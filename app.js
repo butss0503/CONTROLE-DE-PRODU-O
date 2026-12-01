@@ -411,10 +411,41 @@ function uiForm({ title, message = '', fields = [], okText = 'Salvar', cancelTex
         });
         input.value = f.value || (f.options && f.options[0] ? f.options[0].value : '');
         row.appendChild(input);
+      } else if (f.type === 'textarea') {
+        input = document.createElement('textarea');
+        input.rows = f.rows || 3;
+        input.value = f.value || '';
+        input.placeholder = f.placeholder || '';
+        row.appendChild(input);
+      } else if (f.type === 'checks') {
+        // Várias opções marcáveis; o valor é a lista dos marcados.
+        input = document.createElement('div');
+        input.className = 'form-checks';
+        input.tabIndex = -1;
+        const selected = new Set(f.value || []);
+        (f.options || []).forEach(o => {
+          const lab = document.createElement('label');
+          lab.className = 'form-check';
+          if (o.color) lab.style.setProperty('--lc', o.color);
+          const cb = document.createElement('input');
+          cb.type = 'checkbox';
+          cb.value = o.value;
+          cb.checked = selected.has(o.value);
+          const sp = document.createElement('span');
+          sp.textContent = o.label;
+          lab.appendChild(cb);
+          lab.appendChild(sp);
+          input.appendChild(lab);
+        });
+        Object.defineProperty(input, 'value', {
+          get: () => Array.from(input.querySelectorAll('input:checked')).map(cb => cb.value)
+        });
+        row.appendChild(input);
       } else {
         input = document.createElement('input');
         input.type = f.type || 'text';
-        input.value = f.value || '';
+        if (f.type === 'file') { if (f.accept) input.accept = f.accept; }
+        else input.value = f.value || '';
         input.placeholder = f.placeholder || '';
         input.autocomplete = f.autocomplete || 'off';
         input.spellcheck = false;
@@ -497,7 +528,9 @@ function uiForm({ title, message = '', fields = [], okText = 'Salvar', cancelTex
       ev.preventDefault();
       if (busy) return;
       const values = {};
-      Object.keys(inputs).forEach(k => { values[k] = inputs[k].value; });
+      Object.keys(inputs).forEach(k => {
+        values[k] = inputs[k].type === 'file' ? (inputs[k].files[0] || null) : inputs[k].value;
+      });
       if (!onSubmit) return close(values);
       setError('');
       busy = true;
@@ -522,7 +555,7 @@ function uiForm({ title, message = '', fields = [], okText = 'Salvar', cancelTex
 
     overlay.appendChild(form);
     document.body.appendChild(overlay);
-    const firstEmpty = Object.values(inputs).find(i => !i.value) || Object.values(inputs)[0];
+    const firstEmpty = Object.values(inputs).find(i => i.type !== 'file' && i.tagName !== 'DIV' && !i.value) || Object.values(inputs)[0];
     (firstEmpty || okBtn).focus();
   });
 }

@@ -580,10 +580,14 @@ function lerPedidos_() {
     attachments: 'true', attachment_fields: 'name,url,date'
   });
 
+  const labels = trello_('get', '/boards/' + cfg.board + '/labels', { fields: 'name,color', limit: 100 });
+
   const out = {
     status: 'ok',
     loadedAt: Date.now(),
     lists: lists.map(l => ({ id: l.id, name: l.name })),
+    labels: labels.filter(l => l.name).map(l => ({ id: l.id, name: l.name, color: l.color }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
     cards: cards.map(c => {
       const pdf = (c.attachments || []).filter(a => driveIdFromUrl_(a.url) && /\.pdf$/i.test(a.name || '')).pop() || null;
       const items = [];
@@ -593,12 +597,12 @@ function lerPedidos_() {
         id: c.id,
         name: c.name,
         header: !isPedidoName_(c.name),
-        desc: isPedidoName_(c.name) ? '' : String(c.desc || '').slice(0, 600),
+        desc: String(c.desc || '').slice(0, 1500),
         idList: c.idList,
         pos: c.pos,
         due: c.due || null,
         dueComplete: !!c.dueComplete,
-        labels: (c.labels || []).map(l => ({ name: l.name, color: l.color })),
+        labels: (c.labels || []).map(l => ({ id: l.id, name: l.name, color: l.color })),
         checklist: items.map(i => ({ id: i.id, name: i.name, done: i.done })),
         pdf: pdf ? { name: pdf.name, date: pdf.date } : null,
         url: c.shortUrl,
@@ -680,7 +684,11 @@ function handlePedidoAction_(sheet, p) {
   if (r.error) return r.error;
   const who = r.session.user.name;
   try {
+    if (p.action === 'pedidoCriar') return criarPedido_(p, who);
+
     const card = cartaoDoQuadro_(p.cardId);
+
+    if (p.action === 'pedidoEditar') return editarPedido_(card, p, who);
 
     if (p.action === 'pedidoMover') {
       if (!isTrelloId_(p.listId)) return { status: 'error', message: 'Etapa inválida.' };
@@ -745,6 +753,84 @@ function handlePedidoAction_(sheet, p) {
   } catch (err) {
     return { status: 'error', message: String(err.message || err) };
   }
+}
+
+// ---- Criar e editar pedidos pelo dashboard ----
+const CHECKLIST_PRODUCAO = ['Planilhado', 'Etiquetas geradas', 'Cortado e dobrado', 'Conferido', 'Entregue'];
+
+// 'AAAA-MM-DD' → 18h de Brasília (21h UTC). Vazio → null (sem previsão).
+function dueFromDate_(d) {
+  const s = String(d || '').trim();
+  if (!s) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new Error('Data de entrega inválida.');
+  return s + 'T21:00:00.000Z';
+}
+
+function nomePedidoValido_(name) {
+  const n = String(name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!n) throw new Error('Informe o nome do pedido (ex.: PLAN - 201.400).');
+  if (n.indexOf('📌') === 0) throw new Error('O nome não pode começar com 📌 (reservado para títulos de lista).');
+  return n;
+}
+
+// Só aceita etiquetas e listas que existem no quadro configurado.
+function validarListaEEtiquetas_(listId, labelIds) {
+  const board = trelloCfg_().board;
+  let listName = null;
+  if (listId !== undefined) {
+    if (!isTrelloId_(listId)) throw new Error('Escolha a etapa.');
+    const list = trello_('get', '/lists/' + listId, { fields: 'idBoard,name' });
+    if (list.idBoard !== board) throw new Error('Etapa de outro quadro.');
+    listName = list.name;
+  }
+  const ids = Array.isArray(labelIds) ? labelIds.filter(isTrelloId_) : [];
+  if (ids.length) {
+    const valid = {};
+    trello_('get', '/boards/' + board + '/labels', { fields: 'name', limit: 100 }).forEach(l => { valid[l.id] = true; });
+    if (ids.some(id => !valid[id])) throw new Error('Etiqueta inválida.');
+  }
+  return { listName: listName, labelIds: ids };
+}
+
+function criarPedido_(p, who) {
+  const name = nomePedidoValido_(p.name);
+  const v = validarListaEEtiquetas_(p.listId, p.labelIds);
+  const due = dueFromDate_(p.due);
+
+  // Evita pedido duplicado (mesmo nome já aberto no quadro).
+  const existentes = trello_('get', '/boards/' + trelloCfg_().board + '/cards', { fields: 'name' });
+  if (existentes.some(c => String(c.name).trim().toLowerCase() === name.toLowerCase())) {
+    return { status: 'error', message: 'Já existe um pedido "' + name + '" no quadro.' };
+  }
+
+  const params = { idList: p.listId, name: name, desc: String(p.desc || '').slice(0, 5000), pos: 'bottom' };
+  if (due) params.due = due;
+  if (v.labelIds.length) params.idLabels = v.labelIds.join(',');
+  const card = trello_('post', '/cards', params);
+
+  const cl = trello_('post', '/checklists', { idCard: card.id, name: 'Produção' });
+  CHECKLIST_PRODUCAO.forEach(item => trello_('post', '/checklists/' + cl.id + '/checkItems', { name: item }));
+  trello_('post', '/cards/' + card.id + '/actions/comments', { text: 'Pedido criado por ' + who + ' (Dashboard Grande Aço).' });
+  limparCachePedidos_();
+  return { status: 'ok', cardId: card.id, name: name, listName: v.listName };
+}
+
+function editarPedido_(card, p, who) {
+  const name = nomePedidoValido_(p.name);
+  const v = validarListaEEtiquetas_(p.listId, p.labelIds);
+  const params = {
+    name: name,
+    desc: String(p.desc || '').slice(0, 5000),
+    due: dueFromDate_(p.due) || '',
+    idLabels: v.labelIds.join(',')
+  };
+  if (p.listId !== card.idList) { params.idList = p.listId; params.pos = 'bottom'; }
+  trello_('put', '/cards/' + card.id, params);
+  trello_('post', '/cards/' + card.id + '/actions/comments', {
+    text: 'Pedido editado por ' + who + (params.idList ? ' (movido para "' + v.listName + '")' : '') + ' (Dashboard Grande Aço).'
+  });
+  limparCachePedidos_();
+  return { status: 'ok' };
 }
 
 // Rode uma vez no editor do Apps Script depois de preencher TRELLO_KEY e TRELLO_TOKEN.

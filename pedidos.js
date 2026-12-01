@@ -237,6 +237,7 @@ function renderPedidoCard(c, { next, editable, allLists }) {
 
   const actions = editable ? `
     <div class="pedido-actions">
+      <button class="btn-outline" onclick="openEditarPedido('${id}')" ${busy ? 'disabled' : ''}>Editar</button>
       <button class="btn-outline" onclick="choosePedidoPdf('${id}')" ${busy ? 'disabled' : ''}>${c.pdf ? 'Trocar PDF' : 'Anexar PDF'}</button>
       ${next ? `<button class="btn-outline" onclick="movePedido('${id}', '${escapeHtml(next.id)}')" ${busy ? 'disabled' : ''} title="Mover para ${escapeHtml(next.name)}">Avançar →</button>` : ''}
       <select class="pedido-move" aria-label="Mover para outra etapa" ${busy ? 'disabled' : ''}
@@ -353,4 +354,104 @@ async function printPedidoPdf(cardId) {
     pedidosBusy.delete(cardId);
     renderPedidos();
   }
+}
+
+// ---------- Criar e editar pedidos ----------
+function pedidoDateInput(due) {
+  if (!due) return '';
+  const d = new Date(due);
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function pedidoFormFields(card = null) {
+  const { ativas, finais } = pedidosEtapas();
+  const etapas = card ? ativas.concat(finais) : ativas;
+  const defaultList = card ? card.idList : (ativas[0] && ativas[0].id);
+  const fields = [
+    { name: 'name', label: 'Pedido', value: card ? card.name : 'PLAN - ', placeholder: 'PLAN - 201.400', hint: 'Use o número da planilha.' },
+    { name: 'listId', label: 'Etapa', type: 'select', value: defaultList, options: etapas.map(l => ({ value: l.id, label: l.name })) },
+    { name: 'due', label: 'Previsão de entrega', type: 'date', value: card ? pedidoDateInput(card.due) : '', hint: 'Opcional. Fica às 18h desse dia.' },
+    {
+      name: 'labelIds', label: 'Responsáveis e situação', type: 'checks',
+      value: card ? card.labels.map(l => l.id).filter(Boolean) : [],
+      options: (pedidosData.labels || []).map(l => ({ value: l.id, label: l.name, color: TRELLO_LABEL_COLORS[l.color] || '#8590A2' }))
+    },
+    { name: 'desc', label: 'Observações', type: 'textarea', value: card ? card.desc || '' : '', placeholder: 'Cliente, obra, peso, detalhes…' }
+  ];
+  if (!card) fields.push({ name: 'pdf', label: 'PDF de etiquetas (opcional)', type: 'file', accept: 'application/pdf,.pdf', hint: 'Pode anexar agora ou depois.' });
+  return fields;
+}
+
+function pedidoPayloadFromValues(v) {
+  return { name: String(v.name || '').trim(), listId: v.listId, due: v.due || '', labelIds: v.labelIds || [], desc: v.desc || '' };
+}
+
+function validarPedidoForm(v, setError) {
+  const name = String(v.name || '').trim();
+  if (!name || /^PLAN\s*-?\s*$/i.test(name)) { setError('Informe o número do pedido.'); return false; }
+  if (name.startsWith('📌')) { setError('O nome não pode começar com 📌.'); return false; }
+  if (v.pdf && (v.pdf.size > PEDIDOS_PDF_MAX_BYTES || !/\.pdf$/i.test(v.pdf.name))) { setError('O arquivo precisa ser um PDF de até 10 MB.'); return false; }
+  return true;
+}
+
+async function ensurePedidosLoaded() {
+  if (!pedidosData) await loadPedidos(true);
+  if (!pedidosData) { uiAlert(pedidosError || 'Não foi possível carregar o quadro do Trello.'); return false; }
+  if (!pedidosData.labels) { uiAlert('Publique o Code.gs novo no Apps Script para criar e editar pedidos pelo dashboard.'); return false; }
+  return true;
+}
+
+async function openNovoPedido() {
+  if (!(await requireEditAuth())) return;
+  if (!(await ensurePedidosLoaded())) return;
+  await uiForm({
+    title: 'Novo pedido',
+    message: 'O pedido é criado no Trello com o checklist de produção.',
+    fields: pedidoFormFields(null),
+    okText: 'Criar pedido',
+    variant: 'pedido-modal',
+    onSubmit: async (v, setError) => {
+      if (!validarPedidoForm(v, setError)) return false;
+      const r = await cloudAction({ action: 'pedidoCriar', token: sessionToken(), ...pedidoPayloadFromValues(v) }, { attempts: 12 });
+      if (!r || r.status !== 'ok') {
+        if (r && r.code === 'auth') { handleSessionLost('auth'); return true; }
+        setError((r && r.message) || 'Não foi possível criar o pedido.');
+        return false;
+      }
+      if (v.pdf) {
+        const base64 = await readFileAsBase64(v.pdf);
+        const up = await cloudAction({ action: 'pedidoEtiqueta', token: sessionToken(), cardId: r.cardId, fileName: v.pdf.name, base64 }, { attempts: 16 });
+        if (!up || up.status !== 'ok') uiAlert(`Pedido criado, mas o PDF não foi anexado: ${(up && up.message) || 'sem resposta'}. Use "Anexar PDF" no cartão.`);
+      }
+      showToast(`Pedido ${r.name} criado em ${r.listName || 'Trello'}.`);
+      return true;
+    }
+  });
+  await loadPedidos(true, { quiet: true });
+}
+
+async function openEditarPedido(cardId) {
+  if (!(await requireEditAuth())) return;
+  if (!(await ensurePedidosLoaded())) return;
+  const card = pedidosData.cards.find(c => c.id === cardId);
+  if (!card) return uiAlert('Pedido não encontrado. Clique em Atualizar.');
+  await uiForm({
+    title: 'Editar pedido',
+    fields: pedidoFormFields(card),
+    okText: 'Salvar',
+    variant: 'pedido-modal',
+    onSubmit: async (v, setError) => {
+      if (!validarPedidoForm(v, setError)) return false;
+      const r = await cloudAction({ action: 'pedidoEditar', token: sessionToken(), cardId, ...pedidoPayloadFromValues(v) }, { attempts: 12 });
+      if (!r || r.status !== 'ok') {
+        if (r && r.code === 'auth') { handleSessionLost('auth'); return true; }
+        setError((r && r.message) || 'Não foi possível salvar.');
+        return false;
+      }
+      showToast('Pedido atualizado.');
+      return true;
+    }
+  });
+  await loadPedidos(true, { quiet: true });
 }
