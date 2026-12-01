@@ -551,7 +551,8 @@ function trello_(method, path, params) {
 }
 
 function isTrelloId_(id) { return /^[a-f0-9]{24}$/.test(String(id || '')); }
-function isPedidoName_(name) { return /^PLAN\s*-?\s*\d/i.test(String(name || '')); }
+// Cartão de título da lista = nome começando com 📌. Todo o resto é pedido.
+function isPedidoName_(name) { return String(name || '').trim().indexOf('📌') !== 0; }
 function driveIdFromUrl_(url) {
   const m = String(url || '').match(/drive\.google\.com\/file\/d\/([\w-]{20,})/);
   return m ? m[1] : null;

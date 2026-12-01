@@ -25,6 +25,10 @@ let pedidosTimer = null;
 let pedidoPdfTargetId = null;
 const pedidosBusy = new Set();
 
+function isPedidoHeaderName(name) {
+  return String(name || '').trim().startsWith('📌');
+}
+
 function pedidosTabActive() {
   const s = document.getElementById('pedidos');
   return !!s && s.classList.contains('active');
@@ -74,6 +78,8 @@ async function loadPedidos(fresh = false, { quiet = false } = {}) {
   try {
     const r = await cloudGet({ action: 'pedidos', token: sessionToken(), fresh: fresh ? '1' : undefined });
     if (r && r.status === 'ok') {
+      // Cartão de título da lista = nome começando com 📌. Todo o resto é pedido.
+      (r.cards || []).forEach(c => { c.header = isPedidoHeaderName(c.name); });
       pedidosData = r;
       pedidosError = '';
     } else if (r && r.code === 'auth') {
