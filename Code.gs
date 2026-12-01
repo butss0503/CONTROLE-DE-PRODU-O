@@ -391,6 +391,16 @@ function doGet(e) {
       return respond_({ status: 'ok', users: list }, callback);
     }
 
+    // Pedidos do Trello (qualquer usuário logado).
+    if (params.action === 'pedidos') {
+      return respond_(handlePedidosGet_(sheet, params), callback);
+    }
+
+    // PDF de etiquetas de um pedido (qualquer usuário logado).
+    if (params.action === 'etiquetaPdf') {
+      return respond_(handleEtiquetaPdfGet_(sheet, params), callback);
+    }
+
     const db = readDb_(sheet);
     if (!db) return respond_({ empty: true }, callback);
     delete db.pcpPin; // nunca envia o PIN antigo ao navegador
@@ -423,6 +433,11 @@ function doPost(e) {
     const payload = JSON.parse(e.postData ? e.postData.contents : '{}');
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = getDbSheet_(ss);
+
+    // ---- Pedidos do Trello (mover, checklist, PDF de etiquetas) ----
+    if (payload.action && String(payload.action).indexOf('pedido') === 0) {
+      return rememberResult_(payload.opId, handlePedidoAction_(sheet, payload));
+    }
 
     // ---- Ações de conta (login, senha, usuários) ----
     if (payload.action) {
@@ -495,4 +510,247 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// ============================================================================
+// PEDIDOS (TRELLO) + PDF DE ETIQUETAS
+// A chave e o token do Trello ficam SÓ nas Propriedades do Script:
+//   TRELLO_KEY, TRELLO_TOKEN            (obrigatórias)
+//   TRELLO_BOARD_ID                     (opcional; padrão abaixo)
+//   ETIQUETAS_FOLDER_ID                 (criada sozinha no primeiro PDF)
+// Os PDFs ficam numa pasta privada do Google Drive; o cartão do Trello recebe
+// um anexo com o link. O navegador só recebe o PDF pelo Apps Script, com login.
+// Depois de colar a chave e o token, rode testarTrello() uma vez no editor
+// para autorizar o acesso à internet e ao Drive.
+// ============================================================================
+const TRELLO_BOARD_DEFAULT = '6b0ec56614305f7a06083fd2'; // Kanban Produção – Cópia Melhorada
+const ETIQUETAS_FOLDER_NAME = 'Etiquetas - Pedidos Trello';
+const PDF_MAX_BYTES = 10 * 1024 * 1024;
+const PEDIDOS_CACHE_SECONDS = 20;
+const LISTA_GERAR_ETIQUETAS = 'GERAR ETIQUETAS';
+const LISTA_EM_PRODUCAO = 'EM PRODUÇÃO C/D';
+const ITEM_ETIQUETAS = 'Etiquetas geradas';
+
+function trelloCfg_() {
+  const p = PropertiesService.getScriptProperties();
+  const key = p.getProperty('TRELLO_KEY');
+  const token = p.getProperty('TRELLO_TOKEN');
+  if (!key || !token) throw new Error('Trello não configurado: preencha TRELLO_KEY e TRELLO_TOKEN nas Propriedades do Script.');
+  return { key: key, token: token, board: p.getProperty('TRELLO_BOARD_ID') || TRELLO_BOARD_DEFAULT };
+}
+
+function trello_(method, path, params) {
+  const cfg = trelloCfg_();
+  const q = Object.assign({}, params || {}, { key: cfg.key, token: cfg.token });
+  const qs = Object.keys(q).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(q[k])).join('&');
+  const res = UrlFetchApp.fetch('https://api.trello.com/1' + path + '?' + qs, { method: method, muteHttpExceptions: true });
+  const code = res.getResponseCode();
+  if (code >= 300) throw new Error('Trello respondeu ' + code + ': ' + res.getContentText().slice(0, 200));
+  const text = res.getContentText();
+  return text ? JSON.parse(text) : null;
+}
+
+function isTrelloId_(id) { return /^[a-f0-9]{24}$/.test(String(id || '')); }
+function isPedidoName_(name) { return /^PLAN\s*-?\s*\d/i.test(String(name || '')); }
+function driveIdFromUrl_(url) {
+  const m = String(url || '').match(/drive\.google\.com\/file\/d\/([\w-]{20,})/);
+  return m ? m[1] : null;
+}
+
+function requireSession_(sheet, token, needWrite) {
+  const s = getSession_(sheet, token);
+  if (!s) return { error: { status: 'error', code: 'auth', message: 'Entre com seu usuário para ver os pedidos.' } };
+  if (s.user.mustChange) return { error: { status: 'error', code: 'mustChange', message: 'Crie sua senha definitiva primeiro.' } };
+  if (needWrite && !canWrite_(s)) return { error: { status: 'error', code: 'forbidden', message: 'Seu perfil é só de consulta.' } };
+  return { session: s };
+}
+
+// Lê listas e cartões do quadro e devolve só o necessário para a tela.
+function lerPedidos_() {
+  const cfg = trelloCfg_();
+  const cache = CacheService.getScriptCache();
+  const cached = cache.get('pedidos_' + cfg.board);
+  if (cached) return JSON.parse(cached);
+
+  const lists = trello_('get', '/boards/' + cfg.board + '/lists', { fields: 'name,pos', filter: 'open' });
+  const cards = trello_('get', '/boards/' + cfg.board + '/cards', {
+    fields: 'name,desc,idList,due,dueComplete,labels,shortUrl,pos,dateLastActivity',
+    checklists: 'all', checklist_fields: 'name',
+    attachments: 'true', attachment_fields: 'name,url,date'
+  });
+
+  const out = {
+    status: 'ok',
+    loadedAt: Date.now(),
+    lists: lists.map(l => ({ id: l.id, name: l.name })),
+    cards: cards.map(c => {
+      const pdf = (c.attachments || []).filter(a => driveIdFromUrl_(a.url) && /\.pdf$/i.test(a.name || '')).pop() || null;
+      const items = [];
+      (c.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => items.push({ id: it.id, name: it.name, done: it.state === 'complete', pos: it.pos })));
+      items.sort((a, b) => a.pos - b.pos);
+      return {
+        id: c.id,
+        name: c.name,
+        header: !isPedidoName_(c.name),
+        desc: isPedidoName_(c.name) ? '' : String(c.desc || '').slice(0, 600),
+        idList: c.idList,
+        pos: c.pos,
+        due: c.due || null,
+        dueComplete: !!c.dueComplete,
+        labels: (c.labels || []).map(l => ({ name: l.name, color: l.color })),
+        checklist: items.map(i => ({ id: i.id, name: i.name, done: i.done })),
+        pdf: pdf ? { name: pdf.name, date: pdf.date } : null,
+        url: c.shortUrl,
+        lastActivity: c.dateLastActivity
+      };
+    })
+  };
+  const text = JSON.stringify(out);
+  if (text.length < 95000) cache.put('pedidos_' + cfg.board, text, PEDIDOS_CACHE_SECONDS);
+  return out;
+}
+
+function limparCachePedidos_() {
+  try { CacheService.getScriptCache().remove('pedidos_' + trelloCfg_().board); } catch (e) {}
+}
+
+function handlePedidosGet_(sheet, params) {
+  const r = requireSession_(sheet, params.token, false);
+  if (r.error) return r.error;
+  try {
+    if (params.fresh === '1') limparCachePedidos_();
+    return lerPedidos_();
+  } catch (err) {
+    return { status: 'error', message: String(err.message || err) };
+  }
+}
+
+// Confere que o cartão é do quadro configurado e devolve o cartão com anexos.
+function cartaoDoQuadro_(cardId) {
+  if (!isTrelloId_(cardId)) throw new Error('Pedido inválido.');
+  const card = trello_('get', '/cards/' + cardId, {
+    fields: 'name,idBoard,idList', checklists: 'all', attachments: 'true', attachment_fields: 'name,url'
+  });
+  if (card.idBoard !== trelloCfg_().board) throw new Error('Este pedido não pertence ao quadro configurado.');
+  return card;
+}
+
+function pastaEtiquetas_() {
+  const p = PropertiesService.getScriptProperties();
+  const id = p.getProperty('ETIQUETAS_FOLDER_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) {} }
+  const folder = DriveApp.createFolder(ETIQUETAS_FOLDER_NAME);
+  p.setProperty('ETIQUETAS_FOLDER_ID', folder.getId());
+  return folder;
+}
+
+// O arquivo só é entregue se estiver anexado ao cartão E dentro da pasta de etiquetas.
+function arquivoEtiquetaDoCartao_(card) {
+  const folderId = pastaEtiquetas_().getId();
+  const atts = (card.attachments || []).filter(a => driveIdFromUrl_(a.url) && /\.pdf$/i.test(a.name || ''));
+  for (let i = atts.length - 1; i >= 0; i--) {
+    try {
+      const file = DriveApp.getFileById(driveIdFromUrl_(atts[i].url));
+      const parents = file.getParents();
+      while (parents.hasNext()) {
+        if (parents.next().getId() === folderId && !file.isTrashed()) return { file: file, attachment: atts[i] };
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+function handleEtiquetaPdfGet_(sheet, params) {
+  const r = requireSession_(sheet, params.token, false);
+  if (r.error) return r.error;
+  try {
+    const card = cartaoDoQuadro_(params.cardId);
+    const found = arquivoEtiquetaDoCartao_(card);
+    if (!found) return { status: 'error', message: 'Este pedido ainda não tem PDF de etiquetas.' };
+    const blob = found.file.getBlob();
+    return { status: 'ok', name: found.file.getName(), base64: Utilities.base64Encode(blob.getBytes()) };
+  } catch (err) {
+    return { status: 'error', message: String(err.message || err) };
+  }
+}
+
+function handlePedidoAction_(sheet, p) {
+  const r = requireSession_(sheet, p.token, true);
+  if (r.error) return r.error;
+  const who = r.session.user.name;
+  try {
+    const card = cartaoDoQuadro_(p.cardId);
+
+    if (p.action === 'pedidoMover') {
+      if (!isTrelloId_(p.listId)) return { status: 'error', message: 'Etapa inválida.' };
+      const list = trello_('get', '/lists/' + p.listId, { fields: 'idBoard,name' });
+      if (list.idBoard !== trelloCfg_().board) return { status: 'error', message: 'Etapa de outro quadro.' };
+      trello_('put', '/cards/' + card.id, { idList: p.listId, pos: 'bottom' });
+      trello_('post', '/cards/' + card.id + '/actions/comments', { text: 'Movido para "' + list.name + '" por ' + who + ' (Dashboard Grande Aço).' });
+      limparCachePedidos_();
+      return { status: 'ok' };
+    }
+
+    if (p.action === 'pedidoCheck') {
+      if (!isTrelloId_(p.checkItemId)) return { status: 'error', message: 'Item inválido.' };
+      const owns = (card.checklists || []).some(cl => (cl.checkItems || []).some(it => it.id === p.checkItemId));
+      if (!owns) return { status: 'error', message: 'Item não pertence a este pedido.' };
+      trello_('put', '/cards/' + card.id + '/checkItem/' + p.checkItemId, { state: p.done ? 'complete' : 'incomplete' });
+      limparCachePedidos_();
+      return { status: 'ok' };
+    }
+
+    if (p.action === 'pedidoEtiqueta') {
+      const name = String(p.fileName || '').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 120);
+      if (!/\.pdf$/i.test(name)) return { status: 'error', message: 'Envie um arquivo .pdf.' };
+      const bytes = Utilities.base64Decode(String(p.base64 || ''));
+      if (!bytes.length) return { status: 'error', message: 'Arquivo vazio.' };
+      if (bytes.length > PDF_MAX_BYTES) return { status: 'error', message: 'PDF maior que 10 MB.' };
+      if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== '%PDF') return { status: 'error', message: 'O arquivo não é um PDF válido.' };
+
+      // Substitui o PDF anterior (manda o antigo para a lixeira do Drive).
+      const old = arquivoEtiquetaDoCartao_(card);
+      const fileName = 'ETIQUETAS - ' + card.name + '.pdf';
+      const file = pastaEtiquetas_().createFile(Utilities.newBlob(bytes, 'application/pdf', fileName));
+      file.setDescription('Enviado por ' + who + ' em ' + new Date().toLocaleString('pt-BR') + ' (original: ' + name + ')');
+      trello_('post', '/cards/' + card.id + '/attachments', { name: fileName, url: 'https://drive.google.com/file/d/' + file.getId() + '/view' });
+      if (old) {
+        try { trello_('delete', '/cards/' + card.id + '/attachments/' + old.attachment.id); } catch (e) {}
+        try { old.file.setTrashed(true); } catch (e) {}
+      }
+
+      // Marca "Etiquetas geradas" e, se estava em GERAR ETIQUETAS, manda para produção.
+      (card.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => {
+        if (it.name === ITEM_ETIQUETAS && it.state !== 'complete') {
+          trello_('put', '/cards/' + card.id + '/checkItem/' + it.id, { state: 'complete' });
+        }
+      }));
+      let moved = false;
+      const lists = trello_('get', '/boards/' + trelloCfg_().board + '/lists', { fields: 'name' });
+      const atual = lists.filter(l => l.id === card.idList)[0];
+      const prod = lists.filter(l => l.name === LISTA_EM_PRODUCAO)[0];
+      if (atual && prod && atual.name === LISTA_GERAR_ETIQUETAS) {
+        trello_('put', '/cards/' + card.id, { idList: prod.id, pos: 'bottom' });
+        moved = true;
+      }
+      trello_('post', '/cards/' + card.id + '/actions/comments', {
+        text: 'PDF de etiquetas ' + (old ? 'substituído' : 'anexado') + ' por ' + who + (moved ? ' e pedido movido para "' + LISTA_EM_PRODUCAO + '"' : '') + ' (Dashboard Grande Aço).'
+      });
+      limparCachePedidos_();
+      return { status: 'ok', moved: moved, replaced: !!old };
+    }
+
+    return { status: 'error', message: 'Ação desconhecida.' };
+  } catch (err) {
+    return { status: 'error', message: String(err.message || err) };
+  }
+}
+
+// Rode uma vez no editor do Apps Script depois de preencher TRELLO_KEY e TRELLO_TOKEN.
+// Autoriza o acesso ao Trello (internet) e ao Drive, e mostra o quadro no registro.
+function testarTrello() {
+  const cfg = trelloCfg_();
+  const board = trello_('get', '/boards/' + cfg.board, { fields: 'name' });
+  const pasta = pastaEtiquetas_();
+  Logger.log('Trello OK: quadro "' + board.name + '". Pasta de etiquetas no Drive: ' + pasta.getName() + ' (' + pasta.getUrl() + ')');
 }

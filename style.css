@@ -1052,3 +1052,97 @@ body:not(.can-edit) .reconcile-note .btn-outline { display: none; }
 @media (max-width: 760px) {
   .kpi-overview .kpi-card:last-child { grid-column: 1 / -1; }
 }
+
+/* ============================ ABA 6: PEDIDOS (TRELLO) ============================ */
+.pedidos-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pedidos-search {
+  min-height: 34px; padding: 5px 14px; min-width: 200px;
+  background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 999px;
+  color: var(--text); font: inherit; font-size: 0.8rem;
+}
+.pedidos-search:focus { outline: 2px solid var(--ga-sky); outline-offset: 1px; }
+.pedidos-updated { font-size: 0.75rem; color: var(--mute); font-family: var(--font-num); }
+
+.pedidos-kpi .kpi-value { font-family: var(--font-num); }
+.pedidos-kpi.tone-bad { border-color: rgba(248, 113, 113, 0.45); }
+.pedidos-kpi.tone-bad .kpi-value { color: var(--bad); }
+.pedidos-kpi.tone-warn .kpi-value { color: var(--warn); }
+.pedidos-kpi.tone-ok .kpi-value { color: var(--ok); }
+.pedidos-kpi .kpi-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.pedidos-cols {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(250px, 1fr);
+  gap: 12px; overflow-x: auto; padding-bottom: 8px; align-items: start;
+}
+.pedidos-col { background: var(--surface-2); border: 1px solid var(--line); border-radius: var(--r-card); min-height: 120px; }
+.pedidos-col-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 12px 14px; border-bottom: 1px solid var(--line);
+  font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; cursor: help;
+}
+.pedidos-count {
+  min-width: 24px; padding: 1px 8px; border-radius: 999px; text-align: center;
+  background: var(--ga-sky-soft); color: var(--ga-sky-hi); font-family: var(--font-num);
+}
+.pedidos-col-body { display: flex; flex-direction: column; gap: 10px; padding: 10px; }
+.pedidos-col-empty { padding: 18px 8px; text-align: center; color: var(--mute); font-size: 0.78rem; }
+
+.pedido-card {
+  position: relative; display: flex; flex-direction: column; gap: 8px;
+  padding: 12px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: 12px;
+}
+.pedido-card.is-late { border-left: 3px solid var(--bad); }
+.pedido-card.is-busy { opacity: 0.6; pointer-events: none; }
+.pedido-top { display: flex; justify-content: space-between; align-items: center; gap: 6px 8px; flex-wrap: wrap; }
+.pedido-name { color: var(--text); font-family: var(--font-num); font-weight: 800; font-size: 0.86rem; text-decoration: none; white-space: nowrap; }
+.pedido-name:hover { color: var(--ga-sky-hi); text-decoration: underline; }
+.pedido-due { font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; font-family: var(--font-num); }
+.due-late { background: var(--bad-soft); color: var(--bad); }
+.due-soon { background: var(--warn-soft); color: var(--warn); }
+.due-ok, .due-done { background: var(--ok-soft); color: var(--ok); }
+.due-none { color: var(--mute); border: 1px dashed var(--line-strong); }
+
+.pedido-labels { display: flex; flex-wrap: wrap; gap: 4px; }
+.pedido-label {
+  font-size: 0.66rem; font-weight: 700; letter-spacing: 0.03em; padding: 2px 8px; border-radius: 4px;
+  background: color-mix(in srgb, var(--lc) 22%, transparent); color: var(--lc);
+  border: 1px solid color-mix(in srgb, var(--lc) 45%, transparent);
+}
+
+.pedido-check summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
+.pedido-check summary::-webkit-details-marker { display: none; }
+.pedido-progress { flex: 1; height: 6px; border-radius: 999px; background: var(--line-strong); overflow: hidden; }
+.pedido-progress span { display: block; height: 100%; background: var(--ga-sky); border-radius: inherit; }
+.pedido-progress-text { font-size: 0.7rem; color: var(--mute); font-family: var(--font-num); }
+.pedido-check ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
+.pedido-check label { display: flex; align-items: center; gap: 8px; font-size: 0.8rem; cursor: pointer; min-height: 28px; }
+.pedido-check input { width: 16px; height: 16px; accent-color: var(--ga-sky); }
+
+.pedido-pdf .pedido-print { width: 100%; justify-content: center; background: var(--ga-sky); border-color: var(--ga-sky); color: #04131C; font-weight: 800; }
+.pedido-pdf .pedido-print:hover { background: var(--ga-sky-hi); }
+.pedido-nopdf { display: block; font-size: 0.74rem; color: var(--warn); text-align: center; padding: 4px; border: 1px dashed rgba(251, 191, 36, 0.4); border-radius: 8px; }
+
+.pedido-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.pedido-actions .btn-outline { min-height: 30px; padding: 3px 10px; font-size: 0.72rem; }
+.pedido-move {
+  min-height: 30px; padding: 3px 8px; border-radius: 999px; font: inherit; font-size: 0.72rem;
+  background: var(--surface-2); color: var(--text); border: 1px solid var(--line-strong);
+}
+.pedido-busy { font-size: 0.72rem; color: var(--ga-sky-hi); }
+
+.pedidos-finais { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.pedidos-final-chip { font-size: 0.74rem; color: var(--mute); padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; }
+.pedidos-final-chip strong { color: var(--text); font-family: var(--font-num); }
+.pedidos-empty { padding: 28px; text-align: center; color: var(--mute); }
+.pedidos-empty.error { color: var(--bad); background: var(--bad-soft); border-radius: 12px; margin-bottom: 12px; }
+
+.pedido-print-frame { position: fixed; right: 0; bottom: 0; width: 1px; height: 1px; border: 0; opacity: 0; pointer-events: none; }
+
+@media (max-width: 760px) {
+  .pedidos-cols { grid-auto-columns: 86%; scroll-snap-type: x mandatory; }
+  .pedidos-col { scroll-snap-align: start; }
+  .pedidos-search { min-width: 0; flex: 1; }
+}
+@media print {
+  #pedidos .pedido-actions, #pedidos .pedidos-tools, .pedido-print-frame { display: none !important; }
+}

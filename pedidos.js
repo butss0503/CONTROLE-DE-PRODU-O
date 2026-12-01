@@ -1,0 +1,350 @@
+// ============================================================================
+// ABA 6 — PEDIDOS (TRELLO) + PDF DE ETIQUETAS
+// Os dados vêm do Apps Script (ação "pedidos"), que guarda a chave do Trello.
+// Ver: qualquer usuário logado.  Mover / checklist / anexar PDF: admin ou pcp.
+// ============================================================================
+
+// Etapas mostradas como colunas (na ordem do quadro). As demais viram contadores.
+const PEDIDOS_ETAPAS_FINAIS = ['concluído', 'concluido', 'cancelados'];
+const PEDIDOS_AUTO_REFRESH_MS = 60000;
+const PEDIDOS_PDF_MAX_BYTES = 10 * 1024 * 1024;
+
+const TRELLO_LABEL_COLORS = {
+  green: '#4BCE97', yellow: '#F5CD47', orange: '#FEA362', red: '#F87168', purple: '#9F8FEF', blue: '#579DFF',
+  sky: '#6CC3E0', lime: '#94C748', pink: '#E774BB', black: '#8590A2',
+  green_dark: '#1F845A', yellow_dark: '#946F00', orange_dark: '#C25100', red_dark: '#C9372C', purple_dark: '#6E5DC6',
+  blue_dark: '#0C66E4', sky_dark: '#227D9B', lime_dark: '#5B7F24', pink_dark: '#AE4787', black_dark: '#626F86',
+  green_light: '#7EE2B8', yellow_light: '#F8E6A0', orange_light: '#FEC195', red_light: '#FD9891', purple_light: '#B8ACF6',
+  blue_light: '#85B8FF', sky_light: '#9DD9EE', lime_light: '#B3DF72', pink_light: '#F797D2', black_light: '#B3B9C4'
+};
+
+let pedidosData = null;
+let pedidosLoading = false;
+let pedidosError = '';
+let pedidosTimer = null;
+let pedidoPdfTargetId = null;
+const pedidosBusy = new Set();
+
+function pedidosTabActive() {
+  const s = document.getElementById('pedidos');
+  return !!s && s.classList.contains('active');
+}
+
+function pedidosCanView() {
+  const u = currentUser();
+  return !!u && !u.mustChange;
+}
+
+function onPedidosTabShown() {
+  renderPedidosGate();
+  if (pedidosCanView()) loadPedidos(false);
+  clearInterval(pedidosTimer);
+  pedidosTimer = setInterval(() => {
+    if (pedidosTabActive() && pedidosCanView() && !document.hidden) loadPedidos(false, { quiet: true });
+  }, PEDIDOS_AUTO_REFRESH_MS);
+}
+
+function onPedidosAuthChanged() {
+  if (!pedidosCanView()) pedidosData = null;
+  renderPedidosGate();
+  if (pedidosTabActive() && pedidosCanView() && !pedidosData) loadPedidos(false);
+  else if (pedidosData) renderPedidos();
+}
+
+function renderPedidosGate() {
+  const gate = document.getElementById('pedidosGate');
+  const content = document.getElementById('pedidosContent');
+  if (!gate || !content) return;
+  const u = currentUser();
+  const ok = pedidosCanView();
+  gate.hidden = ok;
+  content.hidden = !ok;
+  const txt = document.getElementById('pedidosGateText');
+  if (txt) txt.textContent = u && u.mustChange
+    ? 'Crie sua senha definitiva para ver os pedidos.'
+    : 'Os pedidos têm dados de clientes. Entre com seu usuário para ver.';
+  const btn = gate.querySelector('button');
+  if (btn) btn.textContent = u && u.mustChange ? 'Criar senha' : 'Entrar';
+}
+
+async function loadPedidos(fresh = false, { quiet = false } = {}) {
+  if (!pedidosCanView() || pedidosLoading) return;
+  pedidosLoading = true;
+  if (!quiet && !pedidosData) renderPedidos();
+  try {
+    const r = await cloudGet({ action: 'pedidos', token: sessionToken(), fresh: fresh ? '1' : undefined });
+    if (r && r.status === 'ok') {
+      pedidosData = r;
+      pedidosError = '';
+    } else if (r && r.code === 'auth') {
+      handleSessionLost('auth');
+      return;
+    } else if (r && r.years) {
+      pedidosError = 'O Apps Script ainda está na versão antiga. Publique o novo Code.gs para ver os pedidos.';
+    } else {
+      pedidosError = (r && r.message) || 'Não foi possível carregar os pedidos.';
+    }
+  } catch (e) {
+    pedidosError = 'A nuvem não respondeu. Confira a internet e clique em Atualizar.';
+  } finally {
+    pedidosLoading = false;
+    renderPedidos();
+  }
+}
+
+// ---------- Cálculos ----------
+function pedidoDueInfo(card) {
+  if (!card.due) return { cls: 'none', text: 'Sem previsão', days: null };
+  const due = new Date(card.due);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const dueDay = new Date(due); dueDay.setHours(0, 0, 0, 0);
+  const days = Math.round((dueDay - today) / 86400000);
+  const text = due.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
+  if (card.dueComplete) return { cls: 'done', text: text + ' ✓', days };
+  if (days < 0) return { cls: 'late', text: `${text} · ${-days}d atraso`, days };
+  if (days === 0) return { cls: 'soon', text: `${text} · hoje`, days };
+  if (days <= 7) return { cls: 'soon', text: `${text} · em ${days}d`, days };
+  return { cls: 'ok', text, days };
+}
+
+function pedidosEtapas() {
+  if (!pedidosData) return { ativas: [], finais: [] };
+  const ativas = [], finais = [];
+  pedidosData.lists.forEach(l => {
+    const n = l.name.toLowerCase();
+    (PEDIDOS_ETAPAS_FINAIS.some(f => n.startsWith(f)) ? finais : ativas).push(l);
+  });
+  return { ativas, finais };
+}
+
+function pedidoMatches(card, q) {
+  if (!q) return true;
+  const hay = (card.name + ' ' + card.labels.map(l => l.name).join(' ')).toLowerCase();
+  return q.toLowerCase().split(/\s+/).filter(Boolean).every(t => hay.includes(t));
+}
+
+// ---------- Render ----------
+function renderPedidos() {
+  renderPedidosGate();
+  const board = document.getElementById('pedidosBoard');
+  const kpis = document.getElementById('pedidosKpis');
+  const upd = document.getElementById('pedidosUpdated');
+  if (!board || !kpis) return;
+
+  if (!pedidosData) {
+    kpis.innerHTML = '';
+    board.innerHTML = pedidosError
+      ? `<div class="pedidos-empty error">${escapeHtml(pedidosError)}</div>`
+      : `<div class="pedidos-empty">Carregando pedidos do Trello…</div>`;
+    if (upd) upd.textContent = '';
+    return;
+  }
+
+  const { ativas, finais } = pedidosEtapas();
+  const ativasIds = new Set(ativas.map(l => l.id));
+  const pedidos = pedidosData.cards.filter(c => !c.header);
+  const emAndamento = pedidos.filter(c => ativasIds.has(c.idList));
+  const atrasados = emAndamento.filter(c => { const d = pedidoDueInfo(c); return d.cls === 'late'; });
+  const semana = emAndamento.filter(c => { const d = pedidoDueInfo(c); return d.cls === 'soon'; });
+  const etapaProducao = ativas.filter(l => /produ|montagem/i.test(l.name)).map(l => l.id);
+  const semPdf = emAndamento.filter(c => etapaProducao.includes(c.idList) && !c.pdf);
+
+  kpis.innerHTML = [
+    { label: 'Pedidos em andamento', value: emAndamento.length, sub: `${ativas.length} etapas ativas` },
+    { label: 'Atrasados', value: atrasados.length, sub: atrasados.slice(0, 3).map(c => c.name).join(' · ') || 'Nenhum', tone: atrasados.length ? 'bad' : 'ok' },
+    { label: 'Vencem em 7 dias', value: semana.length, sub: semana.slice(0, 3).map(c => c.name).join(' · ') || 'Nenhum', tone: semana.length ? 'warn' : '' },
+    { label: 'Em produção sem PDF', value: semPdf.length, sub: semPdf.length ? 'Anexe as etiquetas' : 'Todos com etiquetas', tone: semPdf.length ? 'warn' : 'ok' }
+  ].map(k => `
+    <div class="kpi-card pedidos-kpi ${k.tone ? 'tone-' + k.tone : ''}">
+      <div class="kpi-label">${escapeHtml(k.label)}</div>
+      <div class="kpi-value">${k.value}</div>
+      <div class="kpi-sub">${escapeHtml(k.sub)}</div>
+    </div>`).join('');
+
+  const q = (document.getElementById('pedidosBusca') || {}).value || '';
+  const editable = canEdit();
+  const allLists = pedidosData.lists;
+
+  const cols = ativas.map((l, idx) => {
+    const header = pedidosData.cards.find(c => c.header && c.idList === l.id);
+    const cards = pedidos.filter(c => c.idList === l.id && pedidoMatches(c, q)).sort((a, b) => a.pos - b.pos);
+    const next = ativas[idx + 1] || finais.find(f => /conclu/i.test(f.name));
+    return `
+      <div class="pedidos-col">
+        <div class="pedidos-col-head" ${header && header.desc ? `title="${escapeHtml(header.desc)}"` : ''}>
+          <span>${escapeHtml(l.name)}</span><span class="pedidos-count">${cards.length}</span>
+        </div>
+        <div class="pedidos-col-body">
+          ${cards.length ? cards.map(c => renderPedidoCard(c, { next, editable, allLists })).join('') : '<div class="pedidos-col-empty">Nenhum pedido</div>'}
+        </div>
+      </div>`;
+  }).join('');
+
+  const finaisResumo = finais.map(l => {
+    const n = pedidos.filter(c => c.idList === l.id).length;
+    return `<span class="pedidos-final-chip">${escapeHtml(l.name)}: <strong>${n}</strong></span>`;
+  }).join('');
+
+  board.innerHTML = `
+    ${pedidosError ? `<div class="pedidos-empty error">${escapeHtml(pedidosError)}</div>` : ''}
+    <div class="pedidos-cols">${cols}</div>
+    <div class="pedidos-finais">${finaisResumo}</div>`;
+
+  if (upd) {
+    const t = new Date(pedidosData.loadedAt);
+    upd.textContent = 'Atualizado às ' + t.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  }
+}
+
+function renderPedidoCard(c, { next, editable, allLists }) {
+  const due = pedidoDueInfo(c);
+  const done = c.checklist.filter(i => i.done).length;
+  const total = c.checklist.length;
+  const pct = total ? Math.round(done / total * 100) : 0;
+  const busy = pedidosBusy.has(c.id);
+  const id = escapeHtml(c.id);
+
+  const labels = c.labels.map(l => `<span class="pedido-label" style="--lc:${TRELLO_LABEL_COLORS[l.color] || '#8590A2'}">${escapeHtml(l.name || '')}</span>`).join('');
+
+  const checklist = total ? `
+    <details class="pedido-check">
+      <summary>
+        <span class="pedido-progress" role="img" aria-label="${done} de ${total} etapas"><span style="width:${pct}%"></span></span>
+        <span class="pedido-progress-text">${done}/${total}</span>
+      </summary>
+      <ul>
+        ${c.checklist.map(i => `
+          <li><label>
+            <input type="checkbox" ${i.done ? 'checked' : ''} ${editable && !busy ? '' : 'disabled'}
+              onchange="togglePedidoCheck('${id}', '${escapeHtml(i.id)}', this.checked)" />
+            <span>${escapeHtml(i.name)}</span>
+          </label></li>`).join('')}
+      </ul>
+    </details>` : '';
+
+  const pdf = c.pdf
+    ? `<button class="btn-outline pedido-print" onclick="printPedidoPdf('${id}')" ${busy ? 'disabled' : ''} title="${escapeHtml(c.pdf.name)}">🖨 Imprimir etiquetas</button>`
+    : `<span class="pedido-nopdf">Sem PDF de etiquetas</span>`;
+
+  const moveOptions = allLists.filter(l => l.id !== c.idList)
+    .map(l => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.name)}</option>`).join('');
+
+  const actions = editable ? `
+    <div class="pedido-actions">
+      <button class="btn-outline" onclick="choosePedidoPdf('${id}')" ${busy ? 'disabled' : ''}>${c.pdf ? 'Trocar PDF' : 'Anexar PDF'}</button>
+      ${next ? `<button class="btn-outline" onclick="movePedido('${id}', '${escapeHtml(next.id)}')" ${busy ? 'disabled' : ''} title="Mover para ${escapeHtml(next.name)}">Avançar →</button>` : ''}
+      <select class="pedido-move" aria-label="Mover para outra etapa" ${busy ? 'disabled' : ''}
+        onchange="if (this.value) movePedido('${id}', this.value)">
+        <option value="">Mover…</option>${moveOptions}
+      </select>
+    </div>` : '';
+
+  return `
+    <article class="pedido-card ${due.cls === 'late' ? 'is-late' : ''} ${busy ? 'is-busy' : ''}">
+      <div class="pedido-top">
+        <a class="pedido-name" href="${escapeHtml(c.url)}" target="_blank" rel="noopener" title="Abrir no Trello">${escapeHtml(c.name)}</a>
+        <span class="pedido-due due-${due.cls}">${escapeHtml(due.text)}</span>
+      </div>
+      ${labels ? `<div class="pedido-labels">${labels}</div>` : ''}
+      ${checklist}
+      <div class="pedido-pdf">${pdf}</div>
+      ${actions}
+      ${busy ? '<div class="pedido-busy">Salvando no Trello…</div>' : ''}
+    </article>`;
+}
+
+// ---------- Ações ----------
+async function runPedidoAction(cardId, payload, okMsg, attempts = 10) {
+  if (!(await requireEditAuth())) return null;
+  pedidosBusy.add(cardId);
+  renderPedidos();
+  try {
+    const r = await cloudAction({ ...payload, cardId, token: sessionToken() }, { attempts });
+    if (r && r.status === 'ok') {
+      if (okMsg) showToast(typeof okMsg === 'function' ? okMsg(r) : okMsg);
+      return r;
+    }
+    if (r && r.code === 'auth') handleSessionLost('auth');
+    else uiAlert((r && r.message) || 'Não foi possível salvar no Trello.');
+    return null;
+  } finally {
+    pedidosBusy.delete(cardId);
+    await loadPedidos(true, { quiet: true });
+  }
+}
+
+function movePedido(cardId, listId) {
+  const list = pedidosData && pedidosData.lists.find(l => l.id === listId);
+  return runPedidoAction(cardId, { action: 'pedidoMover', listId }, `Pedido movido para ${list ? list.name : 'a nova etapa'}.`);
+}
+
+function togglePedidoCheck(cardId, checkItemId, done) {
+  return runPedidoAction(cardId, { action: 'pedidoCheck', checkItemId, done: !!done }, null);
+}
+
+async function choosePedidoPdf(cardId) {
+  if (!(await requireEditAuth())) return;
+  pedidoPdfTargetId = cardId;
+  const input = document.getElementById('pedidoPdfInput');
+  input.value = '';
+  input.click();
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(file);
+  });
+}
+
+async function onPedidoPdfChosen(input) {
+  const file = input.files && input.files[0];
+  const cardId = pedidoPdfTargetId;
+  pedidoPdfTargetId = null;
+  if (!file || !cardId) return;
+  if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') return uiAlert('Escolha um arquivo PDF.');
+  if (file.size > PEDIDOS_PDF_MAX_BYTES) return uiAlert('O PDF passa de 10 MB. Gere o arquivo com menos páginas ou menor resolução.');
+  const card = pedidosData && pedidosData.cards.find(c => c.id === cardId);
+  if (card && card.pdf && !(await uiConfirm(`O pedido ${card.name} já tem um PDF de etiquetas. Substituir pelo arquivo "${file.name}"?`, { title: 'Trocar PDF', okText: 'Substituir' }))) return;
+  const base64 = await readFileAsBase64(file);
+  await runPedidoAction(cardId, { action: 'pedidoEtiqueta', fileName: file.name, base64 },
+    r => r.moved ? 'PDF anexado e pedido enviado para produção.' : (r.replaced ? 'PDF de etiquetas substituído.' : 'PDF de etiquetas anexado.'), 16);
+}
+
+async function printPedidoPdf(cardId) {
+  const card = pedidosData && pedidosData.cards.find(c => c.id === cardId);
+  pedidosBusy.add(cardId);
+  renderPedidos();
+  try {
+    // Busca direta (sem JSONP): o PDF pode demorar mais que o limite do JSONP.
+    const base = getActiveCloudUrl();
+    const url = `${base}${base.includes('?') ? '&' : '?'}action=etiquetaPdf&token=${encodeURIComponent(sessionToken())}&cardId=${encodeURIComponent(cardId)}&t=${Date.now()}`;
+    const res = await fetch(url, { redirect: 'follow', cache: 'no-store' });
+    const r = await res.json();
+    if (!r || r.status !== 'ok') {
+      if (r && r.code === 'auth') return handleSessionLost('auth');
+      return uiAlert((r && r.message) || 'Não foi possível abrir o PDF.');
+    }
+    const bin = atob(r.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    const frame = document.getElementById('pedidoPrintFrame');
+    frame.onload = () => {
+      setTimeout(() => {
+        try { frame.contentWindow.focus(); frame.contentWindow.print(); }
+        catch (e) { window.open(blobUrl, '_blank'); }
+      }, 300);
+    };
+    frame.src = blobUrl;
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10 * 60 * 1000);
+    showToast(`Abrindo impressão: ${card ? card.name : 'etiquetas'}`);
+  } catch (e) {
+    uiAlert('A nuvem não respondeu ao buscar o PDF. Tente de novo.');
+  } finally {
+    pedidosBusy.delete(cardId);
+    renderPedidos();
+  }
+}

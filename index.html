@@ -33,6 +33,7 @@
       <button class="tab-btn" data-tab="producao-semanal" onclick="switchTab('producao-semanal', this)">3. Produção Semanal</button>
       <button class="tab-btn" data-tab="lancamentos-pcp" onclick="switchTab('lancamentos-pcp', this)">4. Lançamentos & Metas</button>
       <button class="tab-btn" data-tab="controle-sucata" onclick="switchTab('controle-sucata', this)">5. Controle de Sucata</button>
+      <button class="tab-btn" data-tab="pedidos" onclick="switchTab('pedidos', this)">6. Pedidos</button>
     </nav>
 
     <div class="top-filters">
@@ -640,6 +641,34 @@
     </div>
   </section>
 
-  <script src="app.js?v=2026-11-25-dark"></script>
+  <!-- ABA 6: PEDIDOS (TRELLO) + ETIQUETAS -->
+  <section id="pedidos" class="tab-section">
+    <div class="auth-gate" id="pedidosGate" hidden>
+      <svg class="auth-gate-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      <span class="auth-gate-text" id="pedidosGateText">Os pedidos têm dados de clientes. Entre com seu usuário para ver.</span>
+      <button class="btn-login" onclick="onAuthGateClick()">Entrar</button>
+    </div>
+
+    <div id="pedidosContent" hidden>
+      <div class="kpi-grid" id="pedidosKpis"></div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Pedidos por etapa · Trello</span>
+          <div class="pedidos-tools">
+            <input type="search" id="pedidosBusca" class="pedidos-search" placeholder="Buscar PLAN, pessoa…" oninput="renderPedidos()" aria-label="Buscar pedido" />
+            <span class="pedidos-updated" id="pedidosUpdated"></span>
+            <button class="btn-outline" onclick="loadPedidos(true)">Atualizar</button>
+          </div>
+        </div>
+        <div class="pedidos-board" id="pedidosBoard" aria-live="polite"></div>
+      </div>
+    </div>
+    <input type="file" id="pedidoPdfInput" accept="application/pdf,.pdf" hidden onchange="onPedidoPdfChosen(this)" />
+    <iframe id="pedidoPrintFrame" class="pedido-print-frame" title="Impressão de etiquetas" tabindex="-1" aria-hidden="true"></iframe>
+  </section>
+
+  <script src="app.js?v=2026-12-01-pedidos"></script>
+  <script src="pedidos.js?v=2026-12-01"></script>
 </body>
 </html>

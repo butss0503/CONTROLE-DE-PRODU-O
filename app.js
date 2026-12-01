@@ -334,7 +334,7 @@ function userInitials(name) {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // Envia uma ação de conta por POST e lê o resultado por GET (o POST é no-cors).
-async function cloudAction(payload) {
+async function cloudAction(payload, { attempts = 7 } = {}) {
   if (!navigator.onLine) {
     return { status: 'error', code: 'offline', message: 'Sem internet. Conecte-se para continuar.' };
   }
@@ -348,7 +348,7 @@ async function cloudAction(payload) {
     });
   } catch (e) { /* a leitura abaixo decide */ }
 
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < attempts; i++) {
     try {
       const r = await cloudGet({ action: 'result', opId });
       if (r && r.years) {
@@ -356,7 +356,7 @@ async function cloudAction(payload) {
       }
       if (r && !r.pending) return r;
     } catch (e) {}
-    await sleep(500 + i * 350);
+    await sleep(Math.min(500 + i * 350, 2500));
   }
   return { status: 'error', code: 'noresponse', message: 'A nuvem não respondeu. Confira a internet e tente de novo.' };
 }
@@ -692,6 +692,7 @@ function updateAuthUI() {
   body.classList.remove('auth-none', 'auth-admin', 'auth-pcp', 'auth-viewer', 'can-edit');
   body.classList.add(u ? 'auth-' + u.role : 'auth-none');
   if (canEdit()) body.classList.add('can-edit');
+  if (typeof onPedidosAuthChanged === 'function') onPedidosAuthChanged();
 
   const area = document.getElementById('userArea');
   if (area) {
@@ -1969,6 +1970,7 @@ function switchTab(tabId, btn) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.getElementById(tabId).classList.add('active');
   btn.classList.add('active');
+  if (tabId === 'pedidos' && typeof onPedidosTabShown === 'function') onPedidosTabShown();
 }
 
 function toggleUnit(u) {
