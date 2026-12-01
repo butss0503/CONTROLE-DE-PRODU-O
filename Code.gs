@@ -536,6 +536,10 @@ function doPost(e) {
 // para autorizar o acesso à internet e ao Drive.
 // ============================================================================
 const TRELLO_BOARD_DEFAULT = '6b0ec56614305f7a06083fd2'; // Kanban Produção – Cópia Melhorada
+// Cartão "📌 MODELO DE PEDIDO" ARQUIVADO no quadro, com o checklist Produção.
+// Pedidos novos são copiados dele (1 chamada em vez de 7). Pode trocar pela
+// propriedade TRELLO_MODELO_ID. Se o modelo sumir, o checklist é montado item a item.
+const TRELLO_MODELO_DEFAULT = '6b0edd35262749ee61da8ae4';
 const ETIQUETAS_FOLDER_NAME = 'Etiquetas - Pedidos Trello';
 const PDF_MAX_BYTES = 10 * 1024 * 1024;
 const PEDIDOS_CACHE_SECONDS = 20;
@@ -842,14 +846,28 @@ function criarPedido_(p, who) {
     return { status: 'error', message: 'Já existe um pedido "' + name + '" no quadro.' };
   }
 
-  // 2: cria o cartão.  3: checklist.  4: itens + comentário em paralelo (pos fixa a ordem).
   const params = { idList: p.listId, name: name, desc: String(p.desc || '').slice(0, 5000), pos: 'bottom' };
   if (due) params.due = due;
   if (labelIds.length) params.idLabels = labelIds.join(',');
-  const card = trello_('post', '/cards', params);
-  const cl = trello_('post', '/checklists', { idCard: card.id, name: 'Produção' });
-  trelloAll_(CHECKLIST_PRODUCAO.map((item, i) => trelloReq_('post', '/checklists/' + cl.id + '/checkItems', { name: item, pos: (i + 1) * 1024 }))
-    .concat([reqComentario_(card.id, 'Pedido criado por ' + who + ' (Dashboard Grande Aço).')]));
+
+  // Caminho rápido: copia o cartão modelo (já vem com o checklist Produção).
+  let card = null;
+  const modelo = PropertiesService.getScriptProperties().getProperty('TRELLO_MODELO_ID') || TRELLO_MODELO_DEFAULT;
+  if (isTrelloId_(modelo)) {
+    try {
+      card = trello_('post', '/cards', Object.assign({ idCardSource: modelo, keepFromSource: 'checklists' }, params));
+      if (card.closed) trello_('put', '/cards/' + card.id, { closed: 'false' });
+    } catch (e) { card = null; }
+  }
+  if (card) {
+    trello_('post', '/cards/' + card.id + '/actions/comments', { text: 'Pedido criado por ' + who + ' (Dashboard Grande Aço).' });
+  } else {
+    // Sem modelo: cria o cartão e monta o checklist (itens em paralelo; pos fixa a ordem).
+    card = trello_('post', '/cards', params);
+    const cl = trello_('post', '/checklists', { idCard: card.id, name: 'Produção' });
+    trelloAll_(CHECKLIST_PRODUCAO.map((item, i) => trelloReq_('post', '/checklists/' + cl.id + '/checkItems', { name: item, pos: (i + 1) * 1024 }))
+      .concat([reqComentario_(card.id, 'Pedido criado por ' + who + ' (Dashboard Grande Aço).')]));
+  }
   limparCachePedidos_();
   return { status: 'ok', cardId: card.id, name: name, listName: list.name };
 }
