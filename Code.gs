@@ -423,6 +423,18 @@ function doGet(e) {
 }
 
 function doPost(e) {
+  // Pedidos do Trello não mexem na planilha: rodam fora da fila (lock) da produção.
+  let early = null;
+  try { early = JSON.parse(e.postData ? e.postData.contents : '{}'); } catch (err) {}
+  if (early && early.action && String(early.action).indexOf('pedido') === 0) {
+    try {
+      const sh = getDbSheet_(SpreadsheetApp.getActiveSpreadsheet());
+      return rememberResult_(early.opId, handlePedidoAction_(sh, early));
+    } catch (err) {
+      return rememberResult_(early.opId, { status: 'error', message: String(err.message || err) });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) {
     // Não grava sem o lock: o PC vai perceber na leitura de confirmação e tentar de novo.
@@ -548,6 +560,40 @@ function trello_(method, path, params) {
   if (code >= 300) throw new Error('Trello respondeu ' + code + ': ' + res.getContentText().slice(0, 200));
   const text = res.getContentText();
   return text ? JSON.parse(text) : null;
+}
+
+// Monta uma chamada ao Trello para rodar em paralelo com trelloAll_.
+function trelloReq_(method, path, params) {
+  const cfg = trelloCfg_();
+  const q = Object.assign({}, params || {}, { key: cfg.key, token: cfg.token });
+  const qs = Object.keys(q).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(q[k])).join('&');
+  return { url: 'https://api.trello.com/1' + path + '?' + qs, method: method, muteHttpExceptions: true };
+}
+
+// Várias chamadas ao Trello AO MESMO TEMPO (UrlFetchApp.fetchAll). Devolve as respostas na ordem.
+function trelloAll_(reqs) {
+  if (!reqs.length) return [];
+  return UrlFetchApp.fetchAll(reqs).map(res => {
+    const code = res.getResponseCode();
+    if (code >= 300) throw new Error('Trello respondeu ' + code + ': ' + res.getContentText().slice(0, 200));
+    const text = res.getContentText();
+    return text ? JSON.parse(text) : null;
+  });
+}
+
+function reqComentario_(cardId, text) {
+  return trelloReq_('post', '/cards/' + cardId + '/actions/comments', { text: text });
+}
+
+// Lê o cartão (conferindo o quadro) junto com outras leituras, tudo em paralelo.
+function cartaoComExtras_(cardId, extras) {
+  if (!isTrelloId_(cardId)) throw new Error('Pedido inválido.');
+  const reqs = [trelloReq_('get', '/cards/' + cardId, {
+    fields: 'name,idBoard,idList', checklists: 'all', attachments: 'true', attachment_fields: 'name,url'
+  })].concat(extras || []);
+  const out = trelloAll_(reqs);
+  if (out[0].idBoard !== trelloCfg_().board) throw new Error('Este pedido não pertence ao quadro configurado.');
+  return out;
 }
 
 function isTrelloId_(id) { return /^[a-f0-9]{24}$/.test(String(id || '')); }
@@ -683,25 +729,26 @@ function handlePedidoAction_(sheet, p) {
   const r = requireSession_(sheet, p.token, true);
   if (r.error) return r.error;
   const who = r.session.user.name;
+  const board = trelloCfg_().board;
   try {
     if (p.action === 'pedidoCriar') return criarPedido_(p, who);
-
-    const card = cartaoDoQuadro_(p.cardId);
-
-    if (p.action === 'pedidoEditar') return editarPedido_(card, p, who);
+    if (p.action === 'pedidoEditar') return editarPedido_(p, who);
 
     if (p.action === 'pedidoMover') {
       if (!isTrelloId_(p.listId)) return { status: 'error', message: 'Etapa inválida.' };
-      const list = trello_('get', '/lists/' + p.listId, { fields: 'idBoard,name' });
-      if (list.idBoard !== trelloCfg_().board) return { status: 'error', message: 'Etapa de outro quadro.' };
-      trello_('put', '/cards/' + card.id, { idList: p.listId, pos: 'bottom' });
-      trello_('post', '/cards/' + card.id + '/actions/comments', { text: 'Movido para "' + list.name + '" por ' + who + ' (Dashboard Grande Aço).' });
+      const [card, list] = cartaoComExtras_(p.cardId, [trelloReq_('get', '/lists/' + p.listId, { fields: 'idBoard,name' })]);
+      if (list.idBoard !== board) return { status: 'error', message: 'Etapa de outro quadro.' };
+      trelloAll_([
+        trelloReq_('put', '/cards/' + card.id, { idList: p.listId, pos: 'bottom' }),
+        reqComentario_(card.id, 'Movido para "' + list.name + '" por ' + who + ' (Dashboard Grande Aço).')
+      ]);
       limparCachePedidos_();
       return { status: 'ok' };
     }
 
     if (p.action === 'pedidoCheck') {
       if (!isTrelloId_(p.checkItemId)) return { status: 'error', message: 'Item inválido.' };
+      const [card] = cartaoComExtras_(p.cardId, []);
       const owns = (card.checklists || []).some(cl => (cl.checkItems || []).some(it => it.id === p.checkItemId));
       if (!owns) return { status: 'error', message: 'Item não pertence a este pedido.' };
       trello_('put', '/cards/' + card.id + '/checkItem/' + p.checkItemId, { state: p.done ? 'complete' : 'incomplete' });
@@ -717,34 +764,29 @@ function handlePedidoAction_(sheet, p) {
       if (bytes.length > PDF_MAX_BYTES) return { status: 'error', message: 'PDF maior que 10 MB.' };
       if (String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) !== '%PDF') return { status: 'error', message: 'O arquivo não é um PDF válido.' };
 
-      // Substitui o PDF anterior (manda o antigo para a lixeira do Drive).
+      const [card, lists] = cartaoComExtras_(p.cardId, [trelloReq_('get', '/boards/' + board + '/lists', { fields: 'name' })]);
       const old = arquivoEtiquetaDoCartao_(card);
       const fileName = 'ETIQUETAS - ' + card.name + '.pdf';
       const file = pastaEtiquetas_().createFile(Utilities.newBlob(bytes, 'application/pdf', fileName));
       file.setDescription('Enviado por ' + who + ' em ' + new Date().toLocaleString('pt-BR') + ' (original: ' + name + ')');
-      trello_('post', '/cards/' + card.id + '/attachments', { name: fileName, url: 'https://drive.google.com/file/d/' + file.getId() + '/view' });
-      if (old) {
-        try { trello_('delete', '/cards/' + card.id + '/attachments/' + old.attachment.id); } catch (e) {}
-        try { old.file.setTrashed(true); } catch (e) {}
-      }
 
-      // Marca "Etiquetas geradas" e, se estava em GERAR ETIQUETAS, manda para produção.
-      (card.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => {
-        if (it.name === ITEM_ETIQUETAS && it.state !== 'complete') {
-          trello_('put', '/cards/' + card.id + '/checkItem/' + it.id, { state: 'complete' });
-        }
-      }));
-      let moved = false;
-      const lists = trello_('get', '/boards/' + trelloCfg_().board + '/lists', { fields: 'name' });
       const atual = lists.filter(l => l.id === card.idList)[0];
       const prod = lists.filter(l => l.name === LISTA_EM_PRODUCAO)[0];
-      if (atual && prod && atual.name === LISTA_GERAR_ETIQUETAS) {
-        trello_('put', '/cards/' + card.id, { idList: prod.id, pos: 'bottom' });
-        moved = true;
-      }
-      trello_('post', '/cards/' + card.id + '/actions/comments', {
-        text: 'PDF de etiquetas ' + (old ? 'substituído' : 'anexado') + ' por ' + who + (moved ? ' e pedido movido para "' + LISTA_EM_PRODUCAO + '"' : '') + ' (Dashboard Grande Aço).'
-      });
+      const moved = !!(atual && prod && atual.name === LISTA_GERAR_ETIQUETAS);
+
+      // Tudo que sobra vai em paralelo: anexo novo, remover anexo antigo, checklist, mover e comentário.
+      const reqs = [trelloReq_('post', '/cards/' + card.id + '/attachments', { name: fileName, url: 'https://drive.google.com/file/d/' + file.getId() + '/view' })];
+      if (old) reqs.push(trelloReq_('delete', '/cards/' + card.id + '/attachments/' + old.attachment.id));
+      (card.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => {
+        if (it.name === ITEM_ETIQUETAS && it.state !== 'complete') {
+          reqs.push(trelloReq_('put', '/cards/' + card.id + '/checkItem/' + it.id, { state: 'complete' }));
+        }
+      }));
+      if (moved) reqs.push(trelloReq_('put', '/cards/' + card.id, { idList: prod.id, pos: 'bottom' }));
+      reqs.push(reqComentario_(card.id, 'PDF de etiquetas ' + (old ? 'substituído' : 'anexado') + ' por ' + who +
+        (moved ? ' e pedido movido para "' + LISTA_EM_PRODUCAO + '"' : '') + ' (Dashboard Grande Aço).'));
+      trelloAll_(reqs);
+      if (old) { try { old.file.setTrashed(true); } catch (e) {} }
       limparCachePedidos_();
       return { status: 'ok', moved: moved, replaced: !!old };
     }
@@ -773,62 +815,65 @@ function nomePedidoValido_(name) {
   return n;
 }
 
-// Só aceita etiquetas e listas que existem no quadro configurado.
-function validarListaEEtiquetas_(listId, labelIds) {
-  const board = trelloCfg_().board;
-  let listName = null;
-  if (listId !== undefined) {
-    if (!isTrelloId_(listId)) throw new Error('Escolha a etapa.');
-    const list = trello_('get', '/lists/' + listId, { fields: 'idBoard,name' });
-    if (list.idBoard !== board) throw new Error('Etapa de outro quadro.');
-    listName = list.name;
-  }
+// Confere etapa e etiquetas com as respostas já lidas (lista e etiquetas do quadro).
+function conferirListaEEtiquetas_(list, boardLabels, labelIds) {
+  if (!list || list.idBoard !== trelloCfg_().board) throw new Error('Etapa de outro quadro.');
   const ids = Array.isArray(labelIds) ? labelIds.filter(isTrelloId_) : [];
-  if (ids.length) {
-    const valid = {};
-    trello_('get', '/boards/' + board + '/labels', { fields: 'name', limit: 100 }).forEach(l => { valid[l.id] = true; });
-    if (ids.some(id => !valid[id])) throw new Error('Etiqueta inválida.');
-  }
-  return { listName: listName, labelIds: ids };
+  const valid = {};
+  (boardLabels || []).forEach(l => { valid[l.id] = true; });
+  if (ids.some(id => !valid[id])) throw new Error('Etiqueta inválida.');
+  return ids;
 }
 
 function criarPedido_(p, who) {
+  const board = trelloCfg_().board;
   const name = nomePedidoValido_(p.name);
-  const v = validarListaEEtiquetas_(p.listId, p.labelIds);
+  if (!isTrelloId_(p.listId)) throw new Error('Escolha a etapa.');
   const due = dueFromDate_(p.due);
 
-  // Evita pedido duplicado (mesmo nome já aberto no quadro).
-  const existentes = trello_('get', '/boards/' + trelloCfg_().board + '/cards', { fields: 'name' });
+  // 1 rodada: etapa, etiquetas e pedidos existentes em paralelo.
+  const [list, boardLabels, existentes] = trelloAll_([
+    trelloReq_('get', '/lists/' + p.listId, { fields: 'idBoard,name' }),
+    trelloReq_('get', '/boards/' + board + '/labels', { fields: 'name', limit: 100 }),
+    trelloReq_('get', '/boards/' + board + '/cards', { fields: 'name' })
+  ]);
+  const labelIds = conferirListaEEtiquetas_(list, boardLabels, p.labelIds);
   if (existentes.some(c => String(c.name).trim().toLowerCase() === name.toLowerCase())) {
     return { status: 'error', message: 'Já existe um pedido "' + name + '" no quadro.' };
   }
 
+  // 2: cria o cartão.  3: checklist.  4: itens + comentário em paralelo (pos fixa a ordem).
   const params = { idList: p.listId, name: name, desc: String(p.desc || '').slice(0, 5000), pos: 'bottom' };
   if (due) params.due = due;
-  if (v.labelIds.length) params.idLabels = v.labelIds.join(',');
+  if (labelIds.length) params.idLabels = labelIds.join(',');
   const card = trello_('post', '/cards', params);
-
   const cl = trello_('post', '/checklists', { idCard: card.id, name: 'Produção' });
-  CHECKLIST_PRODUCAO.forEach(item => trello_('post', '/checklists/' + cl.id + '/checkItems', { name: item }));
-  trello_('post', '/cards/' + card.id + '/actions/comments', { text: 'Pedido criado por ' + who + ' (Dashboard Grande Aço).' });
+  trelloAll_(CHECKLIST_PRODUCAO.map((item, i) => trelloReq_('post', '/checklists/' + cl.id + '/checkItems', { name: item, pos: (i + 1) * 1024 }))
+    .concat([reqComentario_(card.id, 'Pedido criado por ' + who + ' (Dashboard Grande Aço).')]));
   limparCachePedidos_();
-  return { status: 'ok', cardId: card.id, name: name, listName: v.listName };
+  return { status: 'ok', cardId: card.id, name: name, listName: list.name };
 }
 
-function editarPedido_(card, p, who) {
+function editarPedido_(p, who) {
+  const board = trelloCfg_().board;
   const name = nomePedidoValido_(p.name);
-  const v = validarListaEEtiquetas_(p.listId, p.labelIds);
+  if (!isTrelloId_(p.listId)) throw new Error('Escolha a etapa.');
+  const [card, list, boardLabels] = cartaoComExtras_(p.cardId, [
+    trelloReq_('get', '/lists/' + p.listId, { fields: 'idBoard,name' }),
+    trelloReq_('get', '/boards/' + board + '/labels', { fields: 'name', limit: 100 })
+  ]);
+  const labelIds = conferirListaEEtiquetas_(list, boardLabels, p.labelIds);
   const params = {
     name: name,
     desc: String(p.desc || '').slice(0, 5000),
     due: dueFromDate_(p.due) || '',
-    idLabels: v.labelIds.join(',')
+    idLabels: labelIds.join(',')
   };
   if (p.listId !== card.idList) { params.idList = p.listId; params.pos = 'bottom'; }
-  trello_('put', '/cards/' + card.id, params);
-  trello_('post', '/cards/' + card.id + '/actions/comments', {
-    text: 'Pedido editado por ' + who + (params.idList ? ' (movido para "' + v.listName + '")' : '') + ' (Dashboard Grande Aço).'
-  });
+  trelloAll_([
+    trelloReq_('put', '/cards/' + card.id, params),
+    reqComentario_(card.id, 'Pedido editado por ' + who + (params.idList ? ' (movido para "' + list.name + '")' : '') + ' (Dashboard Grande Aço).')
+  ]);
   limparCachePedidos_();
   return { status: 'ok' };
 }

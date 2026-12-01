@@ -23,7 +23,10 @@ let pedidosLoading = false;
 let pedidosError = '';
 let pedidosTimer = null;
 let pedidoPdfTargetId = null;
-const pedidosBusy = new Set();
+const pedidosBusy = new Set();      // trava o cartão (PDF, imprimir)
+const pedidosSaving = new Map();    // cardId → nº de gravações em andamento (sem travar)
+const pedidosChecklistOpen = new Set();
+let pedidosPendingOps = 0;
 
 function isPedidoHeaderName(name) {
   return String(name || '').trim().startsWith('📌');
@@ -73,6 +76,7 @@ function renderPedidosGate() {
 
 async function loadPedidos(fresh = false, { quiet = false } = {}) {
   if (!pedidosCanView() || pedidosLoading) return;
+  if (quiet && pedidosPendingOps > 0) return;
   pedidosLoading = true;
   if (!quiet && !pedidosData) renderPedidos();
   try {
@@ -213,7 +217,7 @@ function renderPedidoCard(c, { next, editable, allLists }) {
   const labels = c.labels.map(l => `<span class="pedido-label" style="--lc:${TRELLO_LABEL_COLORS[l.color] || '#8590A2'}">${escapeHtml(l.name || '')}</span>`).join('');
 
   const checklist = total ? `
-    <details class="pedido-check">
+    <details class="pedido-check" ${pedidosChecklistOpen.has(c.id) ? 'open' : ''} ontoggle="pedidoChecklistToggled('${id}', this.open)">
       <summary>
         <span class="pedido-progress" role="img" aria-label="${done} de ${total} etapas"><span style="width:${pct}%"></span></span>
         <span class="pedido-progress-text">${done}/${total}</span>
@@ -256,11 +260,16 @@ function renderPedidoCard(c, { next, editable, allLists }) {
       ${checklist}
       <div class="pedido-pdf">${pdf}</div>
       ${actions}
-      ${busy ? '<div class="pedido-busy">Salvando no Trello…</div>' : ''}
+      ${busy || pedidosSaving.get(c.id) ? '<div class="pedido-busy">Salvando no Trello…</div>' : ''}
     </article>`;
 }
 
 // ---------- Ações ----------
+function pedidoChecklistToggled(cardId, open) {
+  if (open) pedidosChecklistOpen.add(cardId); else pedidosChecklistOpen.delete(cardId);
+}
+
+// Ação com trava do cartão (usada para PDF): espera o Trello antes de liberar.
 async function runPedidoAction(cardId, payload, okMsg, attempts = 10) {
   if (!(await requireEditAuth())) return null;
   pedidosBusy.add(cardId);
@@ -276,17 +285,60 @@ async function runPedidoAction(cardId, payload, okMsg, attempts = 10) {
     return null;
   } finally {
     pedidosBusy.delete(cardId);
-    await loadPedidos(true, { quiet: true });
+    renderPedidos();
+    loadPedidos(true, { quiet: true });
+  }
+}
+
+// Ação "otimista": muda a tela na hora, grava no Trello em segundo plano
+// e desfaz (com aviso) se o Trello recusar.
+async function runPedidoOptimistic(cardId, payload, apply, undo, okMsg) {
+  if (!(await requireEditAuth())) return;
+  apply();
+  pedidosSaving.set(cardId, (pedidosSaving.get(cardId) || 0) + 1);
+  pedidosPendingOps++;
+  renderPedidos();
+  let ok = false;
+  try {
+    const r = await cloudAction({ ...payload, cardId, token: sessionToken() }, { attempts: 10 });
+    ok = !!(r && r.status === 'ok');
+    if (ok) { if (okMsg) showToast(okMsg); }
+    else {
+      undo();
+      if (r && r.code === 'auth') handleSessionLost('auth');
+      else uiAlert(((r && r.message) || 'Não foi possível salvar no Trello.') + ' A alteração foi desfeita.');
+    }
+  } catch (e) {
+    undo();
+    uiAlert('A nuvem não respondeu. A alteração foi desfeita; tente de novo.');
+  } finally {
+    const n = (pedidosSaving.get(cardId) || 1) - 1;
+    if (n > 0) pedidosSaving.set(cardId, n); else pedidosSaving.delete(cardId);
+    pedidosPendingOps = Math.max(0, pedidosPendingOps - 1);
+    renderPedidos();
   }
 }
 
 function movePedido(cardId, listId) {
+  const card = pedidosData && pedidosData.cards.find(c => c.id === cardId);
   const list = pedidosData && pedidosData.lists.find(l => l.id === listId);
-  return runPedidoAction(cardId, { action: 'pedidoMover', listId }, `Pedido movido para ${list ? list.name : 'a nova etapa'}.`);
+  if (!card || !list) return;
+  const prev = { idList: card.idList, pos: card.pos };
+  return runPedidoOptimistic(cardId, { action: 'pedidoMover', listId },
+    () => { card.idList = listId; card.pos = Number.MAX_SAFE_INTEGER; },
+    () => { card.idList = prev.idList; card.pos = prev.pos; },
+    `Pedido movido para ${list.name}.`);
 }
 
 function togglePedidoCheck(cardId, checkItemId, done) {
-  return runPedidoAction(cardId, { action: 'pedidoCheck', checkItemId, done: !!done }, null);
+  const card = pedidosData && pedidosData.cards.find(c => c.id === cardId);
+  const item = card && card.checklist.find(i => i.id === checkItemId);
+  if (!item) return;
+  const prev = item.done;
+  return runPedidoOptimistic(cardId, { action: 'pedidoCheck', checkItemId, done: !!done },
+    () => { item.done = !!done; },
+    () => { item.done = prev; },
+    null);
 }
 
 async function choosePedidoPdf(cardId) {
@@ -428,7 +480,7 @@ async function openNovoPedido() {
       return true;
     }
   });
-  await loadPedidos(true, { quiet: true });
+  loadPedidos(true, { quiet: true });
 }
 
 async function openEditarPedido(cardId) {
@@ -453,5 +505,5 @@ async function openEditarPedido(cardId) {
       return true;
     }
   });
-  await loadPedidos(true, { quiet: true });
+  loadPedidos(true, { quiet: true });
 }
