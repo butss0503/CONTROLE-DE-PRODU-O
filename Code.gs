@@ -756,7 +756,7 @@ function handlePedidoAction_(sheet, p) {
 }
 
 // ---- Criar e editar pedidos pelo dashboard ----
-const CHECKLIST_PRODUCAO = ['Planilhado', 'Etiquetas geradas', 'Cortado e dobrado', 'Conferido', 'Entregue'];
+const CHECKLIST_PRODUCAO = ['Planilhado', 'Etiquetas geradas', 'Cortado e dobrado', 'Conferido', 'Carregado'];
 
 // 'AAAA-MM-DD' → 18h de Brasília (21h UTC). Vazio → null (sem previsão).
 function dueFromDate_(d) {
