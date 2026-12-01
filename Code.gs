@@ -904,3 +904,18 @@ function testarTrello() {
   const pasta = pastaEtiquetas_();
   Logger.log('Trello OK: quadro "' + board.name + '". Pasta de etiquetas no Drive: ' + pasta.getName() + ' (' + pasta.getUrl() + ')');
 }
+
+// Rode no editor para conferir o cartão modelo: cria uma cópia de teste, mostra o
+// tempo e o checklist no registro e apaga a cópia em seguida.
+function testarModelo() {
+  const cfg = trelloCfg_();
+  const modelo = PropertiesService.getScriptProperties().getProperty('TRELLO_MODELO_ID') || TRELLO_MODELO_DEFAULT;
+  const lists = trello_('get', '/boards/' + cfg.board + '/lists', { fields: 'name' });
+  const t0 = Date.now();
+  const card = trello_('post', '/cards', { idCardSource: modelo, keepFromSource: 'checklists', idList: lists[0].id, name: 'TESTE DO MODELO (apagar)', pos: 'bottom' });
+  const ms = Date.now() - t0;
+  const full = trello_('get', '/cards/' + card.id, { fields: 'name,closed', checklists: 'all' });
+  trello_('delete', '/cards/' + card.id);
+  const itens = (full.checklists || []).map(cl => cl.name + ': ' + cl.checkItems.map(i => i.name).join(', ')).join(' | ');
+  Logger.log('Modelo OK (' + ms + ' ms). Cópia arquivada? ' + full.closed + '. Checklist → ' + itens);
+}
