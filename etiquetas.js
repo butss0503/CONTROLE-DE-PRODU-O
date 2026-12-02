@@ -1,9 +1,9 @@
 // =========================================================================
 // ETIQUETAS — lê o PDF de etiquetas e põe um QR de rastreio em cada uma
 //
-// Cada página do PDF é uma etiqueta grande (= 1 feixe). O QR novo leva
-// "GA|pedido|seq|os" e fica no canto inferior esquerdo da área do desenho,
-// logo acima dos 3 destacáveis. O QR da máquina não é alterado.
+// Cada página do PDF é uma etiqueta grande (= 1 feixe). O QR de rastreio
+// "GA|pedido|seq|os" entra no lugar do QR da máquina em cada destacável;
+// o QR da máquina da etiqueta grande é apagado (ninguém usa, saía borrado).
 // Bibliotecas carregadas só na hora de imprimir (pdf.js, pdf-lib, qrcode).
 // =========================================================================
 
@@ -14,9 +14,6 @@ const ETQ_LIBS = {
   qrcode: 'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js'
 };
 const ETQ_QR_PREFIX = 'GA';
-const ETQ_QR_SIDE = 44;        // pt (≈ 15,5 mm)
-const ETQ_QR_LEFT = 16;        // pt a partir da borda esquerda da página
-const ETQ_STUB_GAP = 22.5;     // pt entre a linha de base do 1º "Ped:" do destacável e a base do QR
 
 const etqScriptPromises = {};
 function etqLoadScript(src) {
@@ -105,33 +102,71 @@ function etqQrPath(texto) {
   return { d, n };
 }
 
-// Lê as etiquetas e devolve { bytes: PDF com QR de rastreio, labels, semDados }.
+// Posição (pt, origem embaixo à esquerda) de cada QR da máquina na página:
+// imagens quadradas de ~45 pt. O desenho da peça (retangular) fica de fora.
+async function etqQrSlots(page) {
+  const OPS = window.pdfjsLib.OPS;
+  const ops = await page.getOperatorList();
+  const mul = (a, b) => [a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1], a[0] * b[2] + a[2] * b[3],
+    a[1] * b[2] + a[3] * b[3], a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5]];
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack = [];
+  const slots = [];
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    const fn = ops.fnArray[i], args = ops.argsArray[i];
+    if (fn === OPS.save) stack.push(ctm);
+    else if (fn === OPS.restore) ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    else if (fn === OPS.transform) ctm = mul(ctm, args);
+    else if (fn === OPS.paintFormXObjectBegin) { stack.push(ctm); if (Array.isArray(args[0])) ctm = mul(ctm, args[0]); }
+    else if (fn === OPS.paintFormXObjectEnd) ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    else if (fn === OPS.paintImageXObject || fn === OPS.paintJpegXObject || fn === OPS.paintInlineImageXObject) {
+      if (ctm[1] || ctm[2]) continue;                      // imagem girada: não é o QR
+      const w = Math.abs(ctm[0]), h = Math.abs(ctm[3]);
+      if (Math.abs(w - h) > 1 || w < 30 || w > 70) continue;
+      slots.push({ x: Math.min(ctm[4], ctm[4] + ctm[0]), y: Math.min(ctm[5], ctm[5] + ctm[3]), side: w });
+    }
+  }
+  return slots;
+}
+
+function etqDesenharQr(out, d, n, x, y, side, white, black) {
+  const quiet = 2;
+  const mod = side / (n + 2 * quiet);
+  out.drawRectangle({ x, y, width: side, height: side, color: white });
+  out.drawSvgPath(d, { x: x + quiet * mod, y: y + side - quiet * mod, scale: mod, color: black, borderWidth: 0 });
+}
+
+// Lê as etiquetas e devolve { bytes: PDF com QR de rastreio, labels, semDados, semQr }.
 async function etqPrepararPdf(bytes) {
   await etqLoadLibs();
   const src = await window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
   const pdf = await window.PDFLib.PDFDocument.load(bytes);
-  const font = await pdf.embedFont(window.PDFLib.StandardFonts.Helvetica);
   const black = window.PDFLib.rgb(0, 0, 0), white = window.PDFLib.rgb(1, 1, 1);
   const pages = pdf.getPages();
   const labels = [];
   const vistos = new Set();
-  let semDados = 0;
+  let semDados = 0, qrsTrocados = 0, semQr = 0;
 
   for (let i = 0; i < src.numPages; i++) {
     const page = await src.getPage(i + 1);
     const tc = await page.getTextContent();
-    page.cleanup();
     const l = etqParsePage(tc.items);
-    if (!l) { semDados++; continue; }
+    if (!l) { page.cleanup(); semDados++; continue; }
+    let slots = [];
+    try { slots = await etqQrSlots(page); } catch (e) { console.warn('QRs da máquina não localizados na página', i + 1, e); }
+    page.cleanup();
 
+    // Destacáveis (abaixo do 1º "Ped:" deles) recebem o QR de rastreio;
+    // o QR da máquina na etiqueta grande é só apagado.
     const out = pages[i];
-    const quiet = 2;
     const { d, n } = etqQrPath(etqQrTexto(l));
-    const mod = ETQ_QR_SIDE / (n + 2 * quiet);
-    const x = ETQ_QR_LEFT, y = l.stubY + ETQ_STUB_GAP;     // canto inferior esquerdo
-    out.drawRectangle({ x, y, width: ETQ_QR_SIDE, height: ETQ_QR_SIDE, color: white });
-    out.drawSvgPath(d, { x: x + quiet * mod, y: y + ETQ_QR_SIDE - quiet * mod, scale: mod, color: black, borderWidth: 0 });
-    out.drawText('RASTREIO', { x: x + ETQ_QR_SIDE + 3, y: y + 4, size: 6, font, color: black });
+    let naPagina = 0;
+    slots.forEach(s => {
+      if (s.y + s.side / 2 < l.stubY + 25) { etqDesenharQr(out, d, n, s.x, s.y, s.side, white, black); naPagina++; }
+      else out.drawRectangle({ x: s.x, y: s.y, width: s.side, height: s.side, color: white });
+    });
+    qrsTrocados += naPagina;
+    if (!naPagina) semQr++;
 
     const key = l.ped + '|' + l.seq;
     if (!vistos.has(key)) {
@@ -140,5 +175,5 @@ async function etqPrepararPdf(bytes) {
     }
   }
   await src.destroy();
-  return { bytes: await pdf.save(), labels, semDados };
+  return { bytes: await pdf.save(), labels, semDados, qrsTrocados, semQr };
 }

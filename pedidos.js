@@ -495,6 +495,7 @@ async function printPedidoPdf(cardId) {
       if (prep.labels.length) {
         bytes = prep.bytes;
         registrarEtiquetas(cardId, card ? card.name : '', prep.labels);
+        if (prep.semQr) showToast(`${prep.semQr} etiqueta(s) sem destacável com QR: não vão dar para bipar.`, 'warn');
       } else {
         showToast('Não achei Pedido/Seq no PDF: imprimindo sem QR de rastreio.', 'warn');
       }
