@@ -632,7 +632,9 @@ function lerPedidos_() {
   const cfg = trelloCfg_();
   const cache = CacheService.getScriptCache();
   const cached = cache.get('pedidos_' + cfg.board);
-  if (cached) return JSON.parse(cached);
+  if (cached) {
+    try { return JSON.parse(Utilities.ungzip(Utilities.newBlob(Utilities.base64Decode(cached), 'application/x-gzip')).getDataAsString()); } catch (e) {}
+  }
 
   const lists = trello_('get', '/boards/' + cfg.board + '/lists', { fields: 'name,pos', filter: 'open' });
   const cards = trello_('get', '/boards/' + cfg.board + '/cards', {
@@ -642,6 +644,9 @@ function lerPedidos_() {
   });
 
   const labels = trello_('get', '/boards/' + cfg.board + '/labels', { fields: 'name,color', limit: 100 });
+  // Concluídos e cancelados vêm mais enxutos (são centenas): sem descrição e sem checklist.
+  const finais = {};
+  lists.forEach(l => { if (etapaFinal_(l.name)) finais[l.id] = true; });
 
   const out = {
     status: 'ok',
@@ -651,6 +656,7 @@ function lerPedidos_() {
       .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR')),
     cards: cards.map(c => {
       const pdf = (c.attachments || []).filter(a => driveIdFromUrl_(a.url) && /\.pdf$/i.test(a.name || '')).pop() || null;
+      const fim = !!finais[c.idList];
       const items = [];
       (c.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => items.push({ id: it.id, name: it.name, done: it.state === 'complete', pos: it.pos })));
       items.sort((a, b) => a.pos - b.pos);
@@ -658,21 +664,23 @@ function lerPedidos_() {
         id: c.id,
         name: c.name,
         header: !isPedidoName_(c.name),
-        desc: String(c.desc || '').slice(0, 1500),
+        desc: fim ? '' : String(c.desc || '').slice(0, 1500),
         idList: c.idList,
         pos: c.pos,
         due: c.due || null,
         dueComplete: !!c.dueComplete,
         labels: (c.labels || []).map(l => ({ id: l.id, name: l.name, color: l.color })),
-        checklist: items.map(i => ({ id: i.id, name: i.name, done: i.done })),
+        checklist: fim ? [] : items.map(i => ({ id: i.id, name: i.name, done: i.done })),
         pdf: pdf ? { name: pdf.name, date: pdf.date } : null,
         url: c.shortUrl,
         lastActivity: c.dateLastActivity
       };
     })
   };
-  const text = JSON.stringify(out);
-  if (text.length < 95000) cache.put('pedidos_' + cfg.board, text, PEDIDOS_CACHE_SECONDS);
+  try {
+    const z = Utilities.base64Encode(Utilities.gzip(Utilities.newBlob(JSON.stringify(out), 'application/json')).getBytes());
+    if (z.length < 95000) cache.put('pedidos_' + cfg.board, z, PEDIDOS_CACHE_SECONDS);
+  } catch (e) {}
   return out;
 }
 
@@ -916,6 +924,184 @@ function testarTrello() {
   const board = trello_('get', '/boards/' + cfg.board, { fields: 'name' });
   const pasta = pastaEtiquetas_();
   Logger.log('Trello OK: quadro "' + board.name + '". Pasta de etiquetas no Drive: ' + pasta.getName() + ' (' + pasta.getUrl() + ')');
+}
+
+// ---- Comparar o quadro original (Lucas) com a Cópia Melhorada ----
+// Rode no editor: SÓ LÊ os dois quadros e escreve no registro como cada um está
+// (etapas, cartões abertos e arquivados, etiquetas, checklist). Não muda nada.
+const QUADRO_ORIGINAL_NOME = 'Kanban Produção';
+const QUADRO_ORIGINAL_LINK = '9UPSXecW';   // trello.com/b/9UPSXecW (quadro que o Lucas usa)
+
+function resumoQuadro_(boardId) {
+  const b = trello_('get', '/boards/' + boardId, { fields: 'name,shortUrl,closed' });
+  const lists = trello_('get', '/boards/' + boardId + '/lists', { fields: 'name,closed,pos', filter: 'all' });
+  const cards = trello_('get', '/boards/' + boardId + '/cards/all', { fields: 'name,idList,closed', checklists: 'all', checklist_fields: 'name' });
+  const labels = trello_('get', '/boards/' + boardId + '/labels', { fields: 'name,color', limit: 100 });
+  const linhas = ['QUADRO "' + b.name + '" ' + b.shortUrl + ' (id ' + boardId + ')' + (b.closed ? ' [FECHADO]' : '')];
+  lists.sort((x, y) => (x.closed - y.closed) || (x.pos - y.pos)).forEach(l => {
+    const cs = cards.filter(c => c.idList === l.id);
+    const abertos = cs.filter(c => !c.closed).length, arq = cs.length - abertos;
+    const comCheck = cs.filter(c => (c.checklists || []).length).length;
+    linhas.push('  etapa "' + l.name + '"' + (l.closed ? ' [ARQUIVADA]' : '') + ': ' + abertos + ' abertos, ' + arq + ' arquivados, ' + comCheck + ' com checklist');
+  });
+  const nomesCheck = {};
+  cards.forEach(c => (c.checklists || []).forEach(cl => { nomesCheck[cl.name] = (nomesCheck[cl.name] || 0) + 1; }));
+  linhas.push('  checklists: ' + (Object.keys(nomesCheck).map(k => k + ' (' + nomesCheck[k] + ')').join(', ') || 'nenhum'));
+  linhas.push('  etiquetas: ' + labels.map(l => (l.name || '(sem nome)') + '/' + (l.color || '-')).join(', '));
+  linhas.push('  total: ' + cards.length + ' cartões (' + cards.filter(c => c.closed).length + ' arquivados)');
+  return linhas.join('\n');
+}
+
+function compararQuadros() {
+  const cfg = trelloCfg_();
+  const me = trello_('get', '/members/me', { fields: 'username,fullName' });
+  const todos = trello_('get', '/members/me/boards', { fields: 'name,closed,shortUrl', filter: 'all' });
+  const saida = ['Conta da chave do Trello: ' + me.fullName + ' (@' + me.username + ') — enxerga ' + todos.length + ' quadros:'];
+  todos.forEach(b => saida.push('  - "' + b.name + '" ' + b.shortUrl + ' (id ' + b.id + ')' + (b.closed ? ' [FECHADO]' : '')));
+  // Quadro original: nome exato ou qualquer "kanban" que não seja a cópia.
+  const alvo = QUADRO_ORIGINAL_NOME.toLowerCase();
+  const originais = todos.filter(b => b.id !== cfg.board &&
+    (String(b.name).trim().toLowerCase() === alvo || /kanban/i.test(b.name)));
+  saida.push('---- QUADRO DO LUCAS (link ' + QUADRO_ORIGINAL_LINK + ') ----');
+  try {
+    const orig = trello_('get', '/boards/' + QUADRO_ORIGINAL_LINK, { fields: 'name' });
+    saida.push(resumoQuadro_(orig.id));
+  } catch (e) {
+    saida.push('NÃO CONSEGUI LER: ' + e.message);
+    saida.push('  → adicione a conta acima como membro desse quadro no Trello (Compartilhar) e rode de novo.');
+  }
+  const outros = originais.filter(o => o.shortUrl.indexOf(QUADRO_ORIGINAL_LINK) < 0);
+  if (outros.length) saida.push('Outros quadros "kanban": ' + outros.map(o => '"' + o.name + '" ' + o.shortUrl).join(', '));
+  saida.push('---- CÓPIA MELHORADA (usada hoje pelo dashboard) ----');
+  saida.push(resumoQuadro_(cfg.board));
+  Logger.log(saida.join('\n'));
+}
+
+// ---- Migrar o dashboard para o quadro do Lucas ----
+// previaMigracaoQuadroLucas()  → SÓ mostra no registro o que vai mudar.
+// aplicarMigracaoQuadroLucas() → faz as mudanças no quadro do Lucas e passa o
+//   dashboard a usar esse quadro (propriedade TRELLO_BOARD_ID). Pode rodar de novo
+//   sem duplicar nada: só cria o que ainda falta.
+// Cartões concluídos e cancelados ficam como estão (sem checklist).
+const QUADRO_COPIA_ID = '6b0ec56614305f7a06083fd2';
+const NOME_MODELO = '📌 MODELO DE PEDIDO';
+
+function semAcento_(s) { return String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().trim(); }
+function etapaFinal_(nome) { const n = semAcento_(nome); return n.indexOf('CONCLU') === 0 || n.indexOf('CANCELAD') === 0; }
+
+// Itens já feitos conforme a etapa em que o pedido está hoje.
+function itensFeitosPorEtapa_(nomeEtapa) {
+  const n = semAcento_(nomeEtapa);
+  if (n.indexOf('MONTAGEM') === 0) return ['Planilhado', 'Etiquetas geradas', 'Cortado e dobrado'];
+  if (n.indexOf('EM PRODUCAO') === 0) return ['Planilhado', 'Etiquetas geradas'];
+  if (n.indexOf('GERAR ETIQUETAS') === 0) return ['Planilhado'];
+  return [];
+}
+
+// Cartão de título da etapa: nome começa igual ao nome da etapa (ex.: "EM PRODUÇÃO" na
+// etapa "EM PRODUÇÃO C/D") e não é um pedido "PLAN - ...".
+function pareceTitulo_(nomeCartao, nomeEtapa) {
+  const c = semAcento_(nomeCartao), e = semAcento_(nomeEtapa);
+  if (!isPedidoName_(nomeCartao) || /^PLAN\b/.test(c) || /\d{3}\.\d{3}/.test(c)) return false;
+  return c.length >= 5 && c.slice(0, 6) === e.slice(0, 6);
+}
+
+function planoMigracao_() {
+  const alvo = trello_('get', '/boards/' + QUADRO_ORIGINAL_LINK, { fields: 'name' });
+  const [lists, cards, labelsAlvo, labelsCopia] = trelloAll_([
+    trelloReq_('get', '/boards/' + alvo.id + '/lists', { fields: 'name', filter: 'open' }),
+    trelloReq_('get', '/boards/' + alvo.id + '/cards', { fields: 'name,idList', checklists: 'all', checklist_fields: 'name' }),
+    trelloReq_('get', '/boards/' + alvo.id + '/labels', { fields: 'name,color', limit: 100 }),
+    trelloReq_('get', '/boards/' + QUADRO_COPIA_ID + '/labels', { fields: 'name,color', limit: 100 })
+  ]);
+  const listaPorId = {};
+  lists.forEach(l => { listaPorId[l.id] = l; });
+  const temLabel = {};
+  labelsAlvo.forEach(l => { temLabel[semAcento_(l.name)] = true; });
+  const novasEtiquetas = labelsCopia.filter(l => l.name && !temLabel[semAcento_(l.name)]);
+  const titulos = cards.filter(c => listaPorId[c.idList] && pareceTitulo_(c.name, listaPorId[c.idList].name))
+    .map(c => ({ id: c.id, name: c.name, etapa: listaPorId[c.idList].name,
+      checklists: (c.checklists || []).filter(cl => semAcento_(cl.name) === 'PRODUCAO').map(cl => cl.id) }));
+  const ehTitulo = {};
+  titulos.forEach(t => { ehTitulo[t.id] = true; });
+  const cartoes = cards.filter(c => {
+    const l = listaPorId[c.idList];
+    return l && !etapaFinal_(l.name) && isPedidoName_(c.name) && !ehTitulo[c.id] &&
+      !(c.checklists || []).some(cl => semAcento_(cl.name) === 'PRODUCAO');
+  }).map(c => ({ id: c.id, name: c.name, etapa: listaPorId[c.idList].name, feitos: itensFeitosPorEtapa_(listaPorId[c.idList].name) }));
+  const modeloAtual = PropertiesService.getScriptProperties().getProperty('TRELLO_MODELO_ID');
+  let modeloOk = false;
+  if (isTrelloId_(modeloAtual)) {
+    try { modeloOk = trello_('get', '/cards/' + modeloAtual, { fields: 'idBoard' }).idBoard === alvo.id; } catch (e) {}
+  }
+  return { alvo, lists, novasEtiquetas, titulos, cartoes, modeloOk, total: cards.length };
+}
+
+function textoPlano_(p) {
+  const out = ['QUADRO DO LUCAS: "' + p.alvo.name + '" (id ' + p.alvo.id + ') — ' + p.total + ' cartões abertos'];
+  out.push('1) Etiquetas a criar: ' + (p.novasEtiquetas.map(l => l.name + '/' + l.color).join(', ') || 'nenhuma'));
+  out.push('2) Cartão modelo arquivado com o checklist Produção: ' + (p.modeloOk ? 'já existe' : 'criar "' + NOME_MODELO + '"'));
+  out.push('2b) Títulos de etapa a marcar com 📌 (ficam sem checklist): ' + (p.titulos.map(t => '"' + t.name + '"' + (t.checklists.length ? ' (tirar checklist)' : '')).join(', ') || 'nenhum'));
+  out.push('3) Checklist "Produção" em ' + p.cartoes.length + ' pedidos em andamento (concluídos e cancelados ficam como estão):');
+  p.cartoes.forEach(c => out.push('   - [' + c.etapa + '] ' + c.name + (c.feitos.length ? '  → já marcados: ' + c.feitos.join(', ') : '')));
+  out.push('4) Dashboard passa a usar este quadro (TRELLO_BOARD_ID = ' + p.alvo.id + '), com concluídos e cancelados.');
+  return out.join('\n');
+}
+
+function previaMigracaoQuadroLucas() {
+  Logger.log('PRÉVIA — nada foi mudado.\n' + textoPlano_(planoMigracao_()));
+}
+
+function aplicarMigracaoQuadroLucas() {
+  const p = planoMigracao_();
+  const props = PropertiesService.getScriptProperties();
+  const log = ['APLICANDO\n' + textoPlano_(p)];
+
+  // 1) etiquetas
+  if (p.novasEtiquetas.length) {
+    trelloAll_(p.novasEtiquetas.map(l => trelloReq_('post', '/labels', { idBoard: p.alvo.id, name: l.name, color: l.color })));
+    log.push('✓ ' + p.novasEtiquetas.length + ' etiquetas criadas');
+  }
+
+  // 2) cartão modelo (fica arquivado na 1ª etapa)
+  if (!p.modeloOk) {
+    const modelo = trello_('post', '/cards', { idList: p.lists[0].id, name: NOME_MODELO, pos: 'top',
+      desc: 'Cartão usado pelo Dashboard Grande Aço para criar pedidos. Mantenha arquivado; não apague.' });
+    const cl = trello_('post', '/checklists', { idCard: modelo.id, name: 'Produção' });
+    trelloAll_(CHECKLIST_PRODUCAO.map((item, i) => trelloReq_('post', '/checklists/' + cl.id + '/checkItems', { name: item, pos: (i + 1) * 1024 })));
+    trello_('put', '/cards/' + modelo.id, { closed: 'true' });
+    props.setProperty('TRELLO_MODELO_ID', modelo.id);
+    log.push('✓ cartão modelo criado e arquivado (TRELLO_MODELO_ID = ' + modelo.id + ')');
+  }
+
+  // 2b) títulos de etapa ganham 📌 (o dashboard mostra como título, não como pedido)
+  if (p.titulos.length) {
+    const reqs = [];
+    p.titulos.forEach(t => {
+      reqs.push(trelloReq_('put', '/cards/' + t.id, { name: '📌 ' + t.name }));
+      t.checklists.forEach(id => reqs.push(trelloReq_('delete', '/checklists/' + id)));
+    });
+    trelloAll_(reqs);
+    log.push('✓ ' + p.titulos.length + ' títulos de etapa marcados com 📌 (sem checklist)');
+  }
+
+  // 3) checklist nos pedidos em andamento (devagar, para respeitar o limite do Trello)
+  let feitos = 0;
+  p.cartoes.forEach(c => {
+    const cl = trello_('post', '/checklists', { idCard: c.id, name: 'Produção' });
+    trelloAll_(CHECKLIST_PRODUCAO.map((item, i) => trelloReq_('post', '/checklists/' + cl.id + '/checkItems',
+      { name: item, pos: (i + 1) * 1024, checked: c.feitos.indexOf(item) >= 0 ? 'true' : 'false' })));
+    feitos++;
+    Utilities.sleep(700);
+  });
+  if (feitos) log.push('✓ checklist Produção em ' + feitos + ' pedidos');
+
+  // 4) dashboard passa a ler o quadro do Lucas
+  limparCachePedidos_();
+  props.setProperty('TRELLO_BOARD_ID', p.alvo.id);
+  limparCachePedidos_();
+  log.push('✓ dashboard agora usa o quadro "' + p.alvo.name + '". Para voltar para a cópia, apague a propriedade TRELLO_BOARD_ID.');
+  Logger.log(log.join('\n'));
 }
 
 // Rode no editor para conferir o cartão modelo: cria uma cópia de teste, mostra o

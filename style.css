@@ -1133,6 +1133,16 @@ body:not(.can-edit) .reconcile-note .btn-outline { display: none; }
 .pedidos-finais { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .pedidos-final-chip { font-size: 0.74rem; color: var(--mute); padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; }
 .pedidos-final-chip strong { color: var(--text); font-family: var(--font-num); }
+button.pedidos-final-chip { background: transparent; cursor: pointer; font: inherit; font-size: 0.78rem; padding: 6px 12px; }
+button.pedidos-final-chip:hover, button.pedidos-final-chip.is-open { border-color: var(--accent-teal); color: var(--text); }
+.pedidos-final-lista { margin-top: 12px; border: 1px solid var(--line); border-radius: 12px; overflow: auto; max-height: 520px; }
+.pedidos-final-lista .pf-titulo { position: sticky; top: 0; background: var(--surface); padding: 10px 14px; font-weight: 600; font-size: 0.85rem; border-bottom: 1px solid var(--line); }
+.pedidos-final-lista table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+.pedidos-final-lista th { text-align: left; color: var(--mute); font-weight: 500; padding: 6px 14px; }
+.pedidos-final-lista td { padding: 6px 14px; border-top: 1px solid var(--line); vertical-align: top; }
+.pedidos-final-lista .pf-labels { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.pedidos-final-lista .pf-acoes { white-space: nowrap; text-align: right; }
+.pedidos-final-lista .pf-acoes .btn-outline { padding: 3px 8px; font-size: 0.74rem; text-decoration: none; }
 .pedidos-empty { padding: 28px; text-align: center; color: var(--mute); }
 .pedidos-empty.error { color: var(--bad); background: var(--bad-soft); border-radius: 12px; margin-bottom: 12px; }
 

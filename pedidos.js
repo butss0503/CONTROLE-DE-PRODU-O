@@ -117,6 +117,12 @@ function pedidoDueInfo(card) {
   return { cls: 'ok', text, days };
 }
 
+let pedidosFinalAberta = null;
+function togglePedidosFinal(id) {
+  pedidosFinalAberta = pedidosFinalAberta === id ? null : id;
+  renderPedidos();
+}
+
 function pedidosEtapas() {
   if (!pedidosData) return { ativas: [], finais: [] };
   const ativas = [], finais = [];
@@ -195,15 +201,44 @@ function renderPedidos() {
       </div>`;
   }).join('');
 
+  // Concluídos e cancelados: botão com a contagem; clicando abre a lista (com a busca aplicada).
+  if (pedidosFinalAberta && !finais.some(l => l.id === pedidosFinalAberta)) pedidosFinalAberta = null;
   const finaisResumo = finais.map(l => {
-    const n = pedidos.filter(c => c.idList === l.id).length;
-    return `<span class="pedidos-final-chip">${escapeHtml(l.name)}: <strong>${n}</strong></span>`;
+    const todos = pedidos.filter(c => c.idList === l.id);
+    const n = q ? todos.filter(c => pedidoMatches(c, q)).length : todos.length;
+    const aberta = pedidosFinalAberta === l.id || (q && n > 0 && !pedidosFinalAberta);
+    return `<button type="button" class="pedidos-final-chip ${aberta ? 'is-open' : ''}" onclick="togglePedidosFinal('${escapeHtml(l.id)}')"
+      aria-expanded="${aberta ? 'true' : 'false'}">${escapeHtml(l.name)}: <strong>${n}</strong>${q ? ` <small>de ${todos.length}</small>` : ''} ${aberta ? '▴' : '▾'}</button>`;
+  }).join('');
+  const listasAbertas = finais.filter(l => pedidosFinalAberta === l.id ||
+    (q && !pedidosFinalAberta && pedidos.some(c => c.idList === l.id && pedidoMatches(c, q))));
+  const finaisLista = listasAbertas.map(l => {
+    const cs = pedidos.filter(c => c.idList === l.id && pedidoMatches(c, q))
+      .sort((a, b) => String(b.lastActivity || '').localeCompare(String(a.lastActivity || '')));
+    const linhas = cs.slice(0, 300).map(c => {
+      const labels = c.labels.map(x => `<span class="pedido-label" style="--lc:${TRELLO_LABEL_COLORS[x.color] || '#8590A2'}">${escapeHtml(x.name || '')}</span>`).join('');
+      const ult = c.lastActivity ? new Date(c.lastActivity).toLocaleDateString('pt-BR') : '';
+      const prev = c.due ? new Date(c.due).toLocaleDateString('pt-BR') : '';
+      return `<tr>
+        <td class="pf-nome">${escapeHtml(c.name)}${labels ? `<div class="pf-labels">${labels}</div>` : ''}</td>
+        <td>${prev}</td><td>${ult}</td>
+        <td class="pf-acoes">${c.pdf ? `<button class="btn-outline" onclick="printPedidoPdf('${escapeHtml(c.id)}')">🖨</button>` : ''}
+          ${editable ? `<button class="btn-outline" onclick="openEditarPedido('${escapeHtml(c.id)}')">Editar</button>` : ''}
+          ${c.url ? `<a class="btn-outline" href="${escapeHtml(c.url)}" target="_blank" rel="noopener">Trello ↗</a>` : ''}</td>
+      </tr>`;
+    }).join('');
+    return `<div class="pedidos-final-lista">
+      <div class="pf-titulo">${escapeHtml(l.name)} · ${cs.length} pedido(s)${cs.length > 300 ? ' (mostrando os 300 mais recentes; use a busca)' : ''}</div>
+      ${cs.length ? `<table><thead><tr><th>Pedido</th><th>Previsão</th><th>Última mudança</th><th></th></tr></thead><tbody>${linhas}</tbody></table>`
+        : '<div class="pedidos-col-empty">Nenhum pedido</div>'}
+    </div>`;
   }).join('');
 
   board.innerHTML = `
     ${pedidosError ? `<div class="pedidos-empty error">${escapeHtml(pedidosError)}</div>` : ''}
     <div class="pedidos-cols">${cols}</div>
-    <div class="pedidos-finais">${finaisResumo}</div>`;
+    <div class="pedidos-finais">${finaisResumo}</div>
+    ${finaisLista}`;
 
   if (upd) {
     const t = new Date(pedidosData.loadedAt);
