@@ -6,7 +6,12 @@
   <meta name="theme-color" content="#07090C" />
   <title>Bipagem de etiquetas · Grande Aço</title>
   <link rel="icon" type="image/jpeg" href="assets/logo-grande-aco-selo.jpg" />
-  <link rel="apple-touch-icon" href="assets/logo-grande-aco-selo.jpg" />
+  <link rel="apple-touch-icon" href="assets/bipar-180.png" />
+  <link rel="manifest" href="bipar.webmanifest" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="GA Bipagem" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@400;700;800&display=swap" rel="stylesheet">
@@ -194,5 +199,8 @@
 
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" defer></script>
   <script src="bipar.js?v=2026-12-02"></script>
+  <script>
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('bipar-sw.js', { scope: 'bipar' }).catch(() => {});
+  </script>
 </body>
 </html>
