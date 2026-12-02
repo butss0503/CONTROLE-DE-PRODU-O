@@ -24,6 +24,7 @@ let prefs = Object.assign({ modo: 'prod', maquina: '', carga: '', pedido: '' }, 
 let fila = lerJSON(FILA_KEY, []);
 let recentes = lerJSON(RECENTES_KEY, []);
 const pedidos = {};             // ped → { labels: Map(seq → etiqueta), carregando: Promise }
+let listaPedidos = [];           // pedidos com etiquetas cadastradas (para o seletor)
 let ultimoQr = { texto: '', em: 0 };
 let enviando = false;
 let senhaDigitada = '';
@@ -157,10 +158,11 @@ function setModo(modo) {
   $('modeCarga').setAttribute('aria-pressed', prefs.modo === 'carga');
   $('prodSetup').hidden = prefs.modo !== 'prod';
   $('cargaSetup').hidden = prefs.modo !== 'carga';
-  $('faltamCard').hidden = prefs.modo !== 'carga' || !prefs.pedido;
-  if (prefs.modo === 'carga' && prefs.pedido) escolherPedido(prefs.pedido);
-  resultado('', prefs.modo === 'prod' ? 'Aponte para o QR “RASTREIO”' : 'Bipe cada feixe que sobe no caminhão',
-    prefs.modo === 'prod' ? 'Bipe o feixe quando terminar de produzir.' : 'O contador mostra quantos já subiram e quais faltam.');
+  $('faltamCard').hidden = !prefs.pedido;
+  renderListaPedidos();
+  if (prefs.pedido) escolherPedido(prefs.pedido);
+  resultado('', prefs.modo === 'prod' ? 'Bipe o destacável do feixe pronto' : 'Bipe cada feixe que sobe no caminhão',
+    'O contador mostra quantos já foram e a lista abaixo mostra quais faltam.');
 }
 
 async function carregarListaPedidos() {
@@ -168,13 +170,19 @@ async function carregarListaPedidos() {
     const r = await jsonp({ action: 'etqPedidos', token: sessao.token });
     if (r.code === 'auth') return mostrarLogin('Sua sessão expirou. Entre de novo.');
     if (r.status !== 'ok') return;
-    const sel = $('selPedido');
-    const atual = prefs.pedido;
-    sel.innerHTML = '<option value="">Bipe a 1ª etiqueta…</option>' + r.pedidos.map(p =>
-      `<option value="${esc(p.ped)}">${esc(p.cartao || 'Ped ' + p.ped)} · ${p.carga}/${p.total}</option>`).join('');
-    if (atual && !r.pedidos.some(p => p.ped === atual)) sel.insertAdjacentHTML('beforeend', `<option value="${esc(atual)}">Ped ${esc(atual)}</option>`);
-    sel.value = atual || '';
+    listaPedidos = r.pedidos;
+    renderListaPedidos();
   } catch (e) {}
+}
+
+function renderListaPedidos() {
+  const sel = $('selPedido');
+  const atual = prefs.pedido;
+  const campo = prefs.modo === 'carga' ? 'carga' : 'prod';
+  sel.innerHTML = '<option value="">Bipe a 1ª etiqueta…</option>' + listaPedidos.map(p =>
+    `<option value="${esc(p.ped)}">${esc(p.cartao || 'Ped ' + p.ped)} · ${p[campo]}/${p.total}</option>`).join('');
+  if (atual && !listaPedidos.some(p => p.ped === atual)) sel.insertAdjacentHTML('beforeend', `<option value="${esc(atual)}">Ped ${esc(atual)}</option>`);
+  sel.value = atual || '';
 }
 
 // Baixa (uma vez) as etiquetas de um pedido com a situação de cada uma.
@@ -197,7 +205,7 @@ function escolherPedido(ped) {
   prefs.pedido = ped || '';
   gravar(PREFS_KEY, prefs);
   $('selPedido').value = prefs.pedido;
-  $('faltamCard').hidden = !prefs.pedido || prefs.modo !== 'carga';
+  $('faltamCard').hidden = !prefs.pedido;
   renderCarga();
   if (prefs.pedido) carregarPedido(prefs.pedido, true).catch(() => {});
 }
@@ -220,7 +228,7 @@ async function aoLerQr(texto) {
   if (texto === ultimoQr.texto && agora - ultimoQr.em < MESMO_QR_MS) return;
   ultimoQr = { texto, em: agora };
   const q = lerQr(texto);
-  if (!q) return sinal('bad', 'Não é o QR de rastreio', 'Aponte para o QR pequeno escrito “RASTREIO”, não para o QR da máquina.');
+  if (!q) return sinal('bad', 'Não é o QR de rastreio', 'Aponte para o QR de um destacável (etiqueta impressa pelo dashboard).');
   await bipar(q);
 }
 
@@ -228,8 +236,8 @@ function biparManual() {
   const nums = ($('inpManual').value.match(/\d+/g) || []);
   let ped, seq;
   if (nums.length >= 2) { ped = nums[0]; seq = nums[1]; }
-  else if (nums.length === 1 && prefs.modo === 'carga' && prefs.pedido) { ped = prefs.pedido; seq = nums[0]; }
-  else return sinal('bad', 'Digite pedido e Seq', 'Exemplo: 201244 25413' + (prefs.modo === 'carga' && prefs.pedido ? ' (ou só o Seq)' : ''));
+  else if (nums.length === 1 && prefs.pedido) { ped = prefs.pedido; seq = nums[0]; }
+  else return sinal('bad', 'Digite pedido e Seq', 'Exemplo: 201244 25413' + (prefs.pedido ? ' (ou só o Seq)' : ''));
   $('inpManual').value = '';
   bipar({ ped, seq, os: '' });
 }
@@ -243,6 +251,8 @@ async function bipar(q) {
     else if (q.ped !== prefs.pedido) {
       return sinal('bad', 'ETIQUETA DE OUTRO PEDIDO', `Esta é do pedido <strong>${esc(q.ped)}</strong>. O carregamento é do pedido <strong>${esc(prefs.pedido)}</strong>. Não suba este feixe.`);
     }
+  } else if (q.ped !== prefs.pedido) {
+    escolherPedido(q.ped);   // produção: o contador e os faltantes seguem o pedido bipado
   }
 
   let p = null;
@@ -269,8 +279,10 @@ async function bipar(q) {
   atualizarSync();
   renderCarga();
   if (l) {
+    const falta = faltantes(p, modo).length;
     sinal('ok', modo === 'carga' ? 'Carregada ✓' : 'Baixa feita ✓',
-      `OS <strong>${esc(l.os)}</strong> · Seq <strong>${esc(l.seq)}</strong> · ${esc(l.bitola)} · <strong>${kg(l.peso)}</strong>`);
+      `OS <strong>${esc(l.os)}</strong> · Seq <strong>${esc(l.seq)}</strong> · ${esc(l.bitola)} · <strong>${kg(l.peso)}</strong>` +
+      (falta ? `<br>Faltam <strong>${falta}</strong> neste pedido.` : `<br><strong>Pedido completo: ${modo === 'carga' ? 'todos os feixes carregados' : 'todos os feixes produzidos'}.</strong>`));
   } else {
     sinal('ok', 'Registrada (sem internet)', `Pedido ${esc(q.ped)} · Seq ${esc(q.seq)}. A conferência acontece quando o sinal voltar.`);
   }
@@ -299,7 +311,7 @@ async function enviarFila() {
     });
     const peds = new Set(lote.map(b => b.ped));
     peds.forEach(ped => { if (pedidos[ped]) carregarPedido(ped, true).catch(() => {}); });
-    if (prefs.modo === 'carga') carregarListaPedidos();
+    carregarListaPedidos();
   } finally {
     enviando = false;
     atualizarSync();
@@ -354,27 +366,51 @@ function bip(tipo) {
   if (navigator.vibrate) navigator.vibrate(tipo === 'ok' ? 60 : tipo === 'warn' ? [80, 60, 80] : [300, 100, 300]);
 }
 
+// Etiquetas do pedido que ainda não foram bipadas no modo atual, em ordem de OS.
+function faltantes(p, modo) {
+  const labels = p && p.labels ? [...p.labels.values()] : [];
+  return labels.filter(l => !(modo === 'carga' ? l.cargaEm : l.prodEm))
+    .sort((a, b) => Number(a.os) - Number(b.os) || Number(a.seq) - Number(b.seq));
+}
+
 function renderCarga() {
-  if (prefs.modo !== 'carga') return;
+  const modo = prefs.modo;
   const p = prefs.pedido && pedidos[prefs.pedido];
   const labels = p && p.labels ? [...p.labels.values()] : [];
   const total = labels.length;
-  const feitos = labels.filter(l => l.cargaEm);
+  const faltam = faltantes(p, modo);
+  const feitos = labels.filter(l => modo === 'carga' ? l.cargaEm : l.prodEm);
   const pesoTotal = labels.reduce((a, l) => a + (l.peso || 0), 0);
   const pesoFeito = feitos.reduce((a, l) => a + (l.peso || 0), 0);
   $('cargaCount').innerHTML = `${feitos.length}<small> / ${total}</small>`;
   $('cargaKg').innerHTML = total ? `${kg(pesoFeito)}<br>de ${kg(pesoTotal)}` : (prefs.pedido ? 'carregando…' : '—');
   const bar = $('cargaBar');
-  bar.classList.toggle('is-done', total > 0 && feitos.length === total);
+  bar.classList.toggle('is-done', total > 0 && !faltam.length);
   bar.firstElementChild.style.width = (total ? (feitos.length / total) * 100 : 0) + '%';
+  $('btnFalta').disabled = !total;
 
-  const faltam = labels.filter(l => !l.cargaEm).sort((a, b) => Number(a.os) - Number(b.os));
-  $('faltamTitle').textContent = total && !faltam.length ? 'Tudo carregado ✓' : `Faltam ${faltam.length}`;
+  const verbo = modo === 'carga' ? 'carregar' : 'produzir';
+  $('faltamTitle').textContent = total && !faltam.length ? (modo === 'carga' ? 'Tudo carregado ✓' : 'Tudo produzido ✓') : `Faltam ${verbo} ${faltam.length}`;
   $('faltamList').innerHTML = faltam.length ? faltam.map(l => `
-    <li><div><div class="main">OS ${esc(l.os)} · Seq ${esc(l.seq)}</div>
-      <div class="meta">${esc(l.bitola)} · ${kg(l.peso)}${l.desc ? ' · ' + esc(l.desc) : ''}</div></div>
-      <span class="tag ${l.prodEm ? 'tag-wait' : 'tag-warn'}">${l.prodEm ? 'produzida' : 'sem baixa'}</span></li>`).join('')
-    : `<li class="empty">${total ? 'Todos os feixes deste pedido foram bipados.' : 'Escolha o pedido ou bipe a primeira etiqueta.'}</li>`;
+    <li><div><div class="main faltam-seq">Seq ${esc(l.seq)} · OS ${esc(l.os)}</div>
+      <div class="meta">${esc(l.bitola)} · ${kg(l.peso)}${l.qtde ? ' · ' + esc(l.qtde) + ' pç' : ''}${l.desc ? ' · ' + esc(l.desc) : ''}</div></div>
+      ${modo === 'carga' ? `<span class="tag ${l.prodEm ? 'tag-wait' : 'tag-warn'}">${l.prodEm ? 'produzida' : 'sem baixa'}</span>` : '<span class="tag tag-warn">falta</span>'}</li>`).join('')
+    : `<li class="empty">${total ? 'Nenhum feixe faltando neste pedido.' : 'Escolha o pedido ou bipe a primeira etiqueta.'}</li>`;
+}
+
+// Botão "O que falta?": mostra no quadro de resultado quais etiquetas faltam.
+function conferirFaltam() {
+  const p = prefs.pedido && pedidos[prefs.pedido];
+  if (!p || !p.labels) return;
+  const faltam = faltantes(p, prefs.modo);
+  const acao = prefs.modo === 'carga' ? 'carregar' : 'produzir';
+  if (!faltam.length) return sinal('ok', 'Nada faltando ✓', `Todos os ${p.labels.size} feixes do pedido ${esc(prefs.pedido)} já foram ${prefs.modo === 'carga' ? 'carregados' : 'produzidos'}.`);
+  const max = 12;
+  const chips = faltam.slice(0, max).map(l => `<span>Seq ${esc(l.seq)} · OS ${esc(l.os)}</span>`).join('');
+  sinal('warn', `Falta${faltam.length > 1 ? 'm' : ''} ${acao} ${faltam.length}`,
+    `Pedido ${esc(prefs.pedido)} · ${kg(faltam.reduce((a, l) => a + (l.peso || 0), 0))}<div class="faltam-chips">${chips}</div>` +
+    (faltam.length > max ? `e mais ${faltam.length - max} — veja a lista abaixo.` : ''));
+  $('result').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 function addRecente(r) {

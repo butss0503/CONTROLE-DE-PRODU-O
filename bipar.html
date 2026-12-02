@@ -92,6 +92,11 @@
     .btn { min-height: 46px; padding: 10px 18px; border-radius: 999px; border: none; background: var(--text); color: #07090C; font-weight: 800; cursor: pointer; }
     .btn-ghost { min-height: 44px; padding: 10px 16px; border-radius: 999px; border: 1px solid var(--line-strong); background: none; color: var(--text); font-weight: 700; cursor: pointer; }
     .btn-wide { width: 100%; }
+    .btn-falta { margin-top: 12px; }
+    .btn:disabled { opacity: 0.4; cursor: default; }
+    .faltam-seq { font-family: var(--font-num); font-weight: 800; font-size: 1.05rem; }
+    .result-sub .faltam-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .result-sub .faltam-chips span { font-family: var(--font-num); font-weight: 800; padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,0.25); }
 
     .list { list-style: none; display: flex; flex-direction: column; }
     .list li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 9px 2px; border-bottom: 1px solid var(--line); font-size: 0.86rem; }
@@ -147,19 +152,21 @@
       </section>
 
       <section class="card" id="cargaSetup" style="margin-top:12px" hidden>
-        <div class="row">
-          <label class="field">Pedido
-            <select id="selPedido" onchange="escolherPedido(this.value)"><option value="">Bipe a 1ª etiqueta…</option></select>
-          </label>
-          <label class="field">Carga / placa
-            <input id="inpCarga" placeholder="opcional" maxlength="20" onchange="salvarPrefs()" />
-          </label>
-        </div>
+        <label class="field">Carga / placa
+          <input id="inpCarga" placeholder="opcional" maxlength="20" onchange="salvarPrefs()" />
+        </label>
+      </section>
+
+      <section class="card" id="pedidoCard" style="margin-top:12px">
+        <label class="field">Pedido
+          <select id="selPedido" onchange="escolherPedido(this.value)"><option value="">Bipe a 1ª etiqueta…</option></select>
+        </label>
         <div class="counter" aria-live="polite">
           <div class="counter-num" id="cargaCount">0<small> / 0</small></div>
           <div class="counter-kg" id="cargaKg">—</div>
         </div>
         <div class="bar" id="cargaBar"><i style="width:0%"></i></div>
+        <button class="btn btn-wide btn-falta" id="btnFalta" onclick="conferirFaltam()" disabled>O que falta?</button>
       </section>
 
       <div class="cam" id="cam" style="margin-top:12px">
@@ -173,8 +180,13 @@
       </div>
 
       <section class="result" id="result" aria-live="assertive" style="margin-top:12px">
-        <div class="result-title" id="resTitle">Aponte para o QR “RASTREIO”</div>
-        <div class="result-sub" id="resSub">Fica no canto da etiqueta grande, ao lado do desenho.</div>
+        <div class="result-title" id="resTitle">Aponte para o QR de um destacável</div>
+        <div class="result-sub" id="resSub">Qualquer um dos 3 destacáveis serve.</div>
+      </section>
+
+      <section class="card" id="faltamCard" style="margin-top:12px" hidden>
+        <h2 id="faltamTitle">Faltam</h2>
+        <ul class="list" id="faltamList"></ul>
       </section>
 
       <section class="card" style="margin-top:12px">
@@ -185,11 +197,6 @@
         </div>
       </section>
 
-      <section class="card" id="faltamCard" style="margin-top:12px" hidden>
-        <h2 id="faltamTitle">Faltam</h2>
-        <ul class="list" id="faltamList"></ul>
-      </section>
-
       <section class="card" style="margin-top:12px">
         <h2>Últimas bipagens</h2>
         <ul class="list" id="recentes"><li class="empty">Nenhuma ainda.</li></ul>
@@ -198,7 +205,7 @@
   </main>
 
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" defer></script>
-  <script src="bipar.js?v=2026-12-02"></script>
+  <script src="bipar.js?v=2026-12-02b"></script>
   <script>
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('bipar-sw.js', { scope: 'bipar' }).catch(() => {});
   </script>
