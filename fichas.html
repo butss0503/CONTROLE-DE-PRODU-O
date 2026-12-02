@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fichas de retirada e entrega · Grande Aço</title>
+  <link rel="icon" type="image/jpeg" href="assets/logo-grande-aco-selo.jpg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@400;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #07090C; --surface: #0F1318; --surface-2: #161B22; --line: #232A33; --line-strong: #323B47;
+      --text: #E8EDF2; --muted: #93A0AE; --sky: #3DAEE9; --sky-soft: rgba(61, 174, 233, 0.12);
+      --bad: #F87171; --ok: #34D399;
+      --font-ui: Archivo, system-ui, -apple-system, 'Segoe UI', sans-serif;
+      --font-num: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+      /* folha impressa */
+      --ink: #111827; --ink-2: #4B5563; --blue: #1D4ED8; --blue-soft: #EFF6FF; --red: #DC2626; --rule: #111827;
+    }
+    * { box-sizing: border-box; margin: 0; }
+    body { background: var(--bg); color: var(--text); font-family: var(--font-ui); font-size: 15px; }
+    button, input, select, textarea { font: inherit; color: inherit; }
+
+    .top { display: flex; align-items: center; gap: 14px; padding: 14px 22px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 5; }
+    .top h1 { font-size: 1.05rem; font-weight: 800; font-variation-settings: 'wdth' 125; letter-spacing: 0.01em; }
+    .top h1 b { color: var(--sky); }
+    .top .spacer { flex: 1; }
+    .top a { color: var(--muted); text-decoration: none; font-size: 0.86rem; }
+    .top a:hover { color: var(--text); }
+
+    .layout { display: grid; grid-template-columns: minmax(380px, 520px) 1fr; gap: 22px; padding: 20px 22px 60px; align-items: start; }
+    @media (max-width: 1150px) { .layout { grid-template-columns: 1fr; } }
+
+    .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px; }
+    .panel + .panel { margin-top: 14px; }
+    .panel h2 { font-size: 0.72rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 12px; font-variation-settings: 'wdth' 125; }
+    .grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+    .c2 { grid-column: span 2; } .c3 { grid-column: span 3; } .c4 { grid-column: span 4; } .c6 { grid-column: span 6; } .c1 { grid-column: span 1; }
+    label.f { display: flex; flex-direction: column; gap: 5px; font-size: 0.76rem; font-weight: 700; color: var(--muted); min-width: 0; }
+    label.f input, label.f select, label.f textarea { min-width: 0; width: 100%; min-height: 40px; padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--text); font-size: 0.92rem; font-weight: 500; }
+    label.f textarea { min-height: 56px; resize: vertical; }
+    label.f input:focus, label.f select:focus, label.f textarea:focus { outline: 2px solid var(--sky); outline-offset: 1px; border-color: transparent; }
+    .num { font-family: var(--font-num); }
+
+    .seg { display: grid; grid-template-columns: 1fr 1fr; background: var(--surface-2); border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px; gap: 4px; margin-bottom: 14px; }
+    .seg button { border: none; background: none; min-height: 40px; border-radius: 999px; font-weight: 800; color: var(--muted); cursor: pointer; }
+    .seg button[aria-pressed="true"] { background: var(--text); color: var(--bg); }
+
+    .item { border: 1px solid var(--line-strong); border-radius: 12px; padding: 12px; background: var(--surface-2); }
+    .item + .item { margin-top: 10px; }
+    .item-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+    .item-head strong { font-family: var(--font-num); font-size: 0.86rem; color: var(--sky); }
+    .item-head .nome { flex: 1; font-size: 0.84rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .icon-btn { border: 1px solid var(--line-strong); background: none; border-radius: 8px; min-width: 34px; min-height: 34px; cursor: pointer; color: var(--muted); }
+    .icon-btn:hover { color: var(--text); border-color: var(--muted); }
+    .icon-btn.danger:hover { color: var(--bad); border-color: var(--bad); }
+    .item label.f input, .item label.f select { background: var(--surface); }
+    .item [data-show] { display: none; }
+
+    .btn { min-height: 42px; padding: 9px 18px; border-radius: 999px; border: none; background: var(--text); color: var(--bg); font-weight: 800; cursor: pointer; }
+    .btn-ghost { min-height: 42px; padding: 9px 16px; border-radius: 999px; border: 1px solid var(--line-strong); background: none; color: var(--text); font-weight: 700; cursor: pointer; }
+    .btn-ghost:hover { border-color: var(--muted); }
+    .btn-sky { background: var(--sky); color: #04131c; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    .actions.wide > * { flex: 1; }
+    .hint { font-size: 0.8rem; color: var(--muted); margin-top: 8px; line-height: 1.45; }
+    .saved-list { list-style: none; padding: 0; display: flex; flex-direction: column; max-height: 260px; overflow: auto; }
+    .saved-list li { display: grid; grid-template-columns: 1fr auto auto; gap: 6px; align-items: center; padding: 8px 2px; border-bottom: 1px solid var(--line); font-size: 0.85rem; }
+    .saved-list li:last-child { border-bottom: none; }
+    .saved-list .meta { color: var(--muted); font-size: 0.76rem; }
+    .saved-list .empty { display: block; color: var(--muted); }
+    .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--text); color: var(--bg); padding: 10px 16px; border-radius: 999px; font-weight: 700; font-size: 0.88rem; opacity: 0; transition: opacity .2s; pointer-events: none; }
+    .toast.show { opacity: 1; }
+
+    /* ------------------------------------------------ folha (A4) */
+    .preview-wrap { position: sticky; top: 76px; }
+    .preview-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; color: var(--muted); font-size: 0.82rem; }
+    .preview-bar .spacer { flex: 1; }
+    .sheet { width: 210mm; min-height: 296mm; background: #fff; color: var(--ink); padding: 14mm 13mm 12mm; font-family: var(--font-ui); font-size: 10pt; box-shadow: 0 10px 40px rgba(0,0,0,.45); transform-origin: top left; display: flex; flex-direction: column; }
+    .sheet-scale { overflow: hidden; }
+    .s-head { display: grid; grid-template-columns: 62mm 1fr; border: 1.6pt solid var(--rule); border-top: 4pt solid var(--blue); }
+    .s-brand { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-right: 1.2pt solid var(--rule); }
+    .s-brand img { width: 17mm; height: 17mm; object-fit: contain; }
+    .s-brand .ga { color: var(--blue); font-weight: 800; font-size: 8pt; }
+    .s-brand .nm { font-weight: 800; font-size: 13pt; line-height: 1.05; font-variation-settings: 'wdth' 112; }
+    .s-brand .sub { font-size: 5.6pt; letter-spacing: 0.24em; font-weight: 700; color: var(--ink-2); margin-top: 2px; }
+    .s-title { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 8px 14px; }
+    .s-title h3 { font-size: 13pt; font-weight: 800; line-height: 1.2; }
+    .s-title p { color: var(--blue); font-size: 7pt; font-weight: 800; letter-spacing: 0.1em; margin-top: 5px; }
+
+    .s-info { border: 1.6pt solid var(--rule); margin-top: 5mm; }
+    .s-info .r1 { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1.2pt solid var(--rule); }
+    .s-info .r1 > div { padding: 8px 12px; display: flex; align-items: center; }
+    .s-info .r1 > div + div { border-left: 1.2pt solid var(--rule); justify-content: flex-end; }
+    .s-ped { font-weight: 800; font-size: 10pt; }
+    .s-ped b { color: var(--blue); font-size: 14pt; margin-left: 4px; }
+    .s-badge { border: 1pt solid #93C5FD; border-left: 3pt solid var(--blue); background: var(--blue-soft); color: var(--blue); font-weight: 800; padding: 5px 14px; border-radius: 3px; font-size: 9.5pt; }
+    .s-info .r2 { display: grid; grid-template-columns: 1.6fr 1fr; gap: 14px; padding: 8px 12px; font-weight: 800; font-size: 9pt; }
+    .s-info .r2 + .r2 { border-top: 1pt solid #D1D5DB; }
+    .s-line { display: flex; gap: 6px; align-items: flex-end; white-space: nowrap; }
+    .s-line span { flex: 1; border-bottom: 1pt solid var(--ink); min-height: 12pt; font-weight: 500; padding-left: 4px; overflow: hidden; text-overflow: ellipsis; }
+
+    table.s-tab { width: 100%; border-collapse: collapse; margin-top: 5mm; border: 1.6pt solid var(--rule); }
+    .s-tab th { background: #111827; color: #fff; font-size: 8pt; font-weight: 800; padding: 7px 6px; letter-spacing: 0.04em; }
+    .s-tab td { border: 1pt solid var(--rule); padding: 7px 8px; vertical-align: middle; }
+    .s-tab tr { break-inside: avoid; page-break-inside: avoid; }
+    .s-tab .it { text-align: center; font-weight: 800; width: 9mm; }
+    .s-tab .el { width: 60mm; }
+    .s-tab .el h4 { font-size: 10pt; font-weight: 800; line-height: 1.2; }
+    .s-tab .el p { font-size: 7.6pt; color: var(--ink-2); line-height: 1.35; margin-top: 3px; }
+    .s-tab .el .spec { color: var(--blue); font-weight: 800; }
+    .s-tab .el .obs { color: var(--ink); font-style: italic; }
+    .s-tab .qt { text-align: center; font-weight: 800; font-size: 17pt; width: 14mm; }
+    .s-tab .vs { text-align: center; width: 24mm; color: #9CA3AF; font-size: 7pt; }
+    .s-tab .vs i { display: block; font-style: normal; font-size: 12pt; color: #D1D5DB; letter-spacing: 6px; }
+    .s-tab .il { padding: 4px 6px; }
+    .s-tab .il svg { width: 100%; height: auto; display: block; }
+    .s-tab tfoot td { background: #F9FAFB; font-weight: 800; }
+    .s-tab tfoot .lbl { text-align: right; font-size: 9pt; }
+    .s-tab tfoot .tot { text-align: center; color: var(--blue); font-size: 17pt; }
+    .s-tab tfoot .desc { font-size: 7.6pt; line-height: 1.4; }
+
+    .s-decl { border: 1.2pt solid var(--rule); margin-top: 5mm; padding: 10px 14px 14px; font-size: 8.4pt; line-height: 1.5; break-inside: avoid; }
+    .s-sign { display: grid; grid-template-columns: 1fr 1fr; gap: 26px; margin-top: 30px; }
+    .s-sign div { border-top: 1.2pt solid var(--ink); padding-top: 5px; text-align: center; font-weight: 800; font-size: 8.2pt; }
+    .s-foot { margin-top: 6mm; padding-top: 3mm; display: flex; justify-content: space-between; color: #6B7280; font-size: 7.6pt; border-top: 0.8pt solid #D1D5DB; }
+    .s-gap { flex: 1; }
+
+    @page { size: A4; margin: 12mm 0 16mm; }
+    @media print {
+      body { background: #fff; }
+      .top, .editor, .preview-bar, .toast { display: none !important; }
+      .layout { display: block; padding: 0; }
+      .preview-wrap { position: static; }
+      .sheet-scale { overflow: visible; height: auto !important; }
+      .sheet { box-shadow: none; transform: none !important; min-height: 296mm; }
+      .sheet { min-height: 0; padding: 0 13mm; }
+      .s-gap { display: none; }
+      .s-foot { break-inside: avoid; }
+      * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <h1><b>GA</b> · Fichas de retirada e entrega</h1>
+    <div class="spacer"></div>
+    <a href="index.html">← Voltar ao dashboard</a>
+  </header>
+
+  <div class="layout">
+    <!-- EDITOR -->
+    <div class="editor">
+      <section class="panel">
+        <div class="seg" role="group" aria-label="Tipo de ficha">
+          <button id="tipoRetirada" aria-pressed="true" onclick="setTipo('retirada')">Ficha de retirada</button>
+          <button id="tipoEntrega" aria-pressed="false" onclick="setTipo('entrega')">Ficha de entrega</button>
+        </div>
+        <div class="grid">
+          <label class="f c2">Pedido nº<input id="fPedido" class="num" placeholder="201.364" oninput="atualizar()" /></label>
+          <label class="f c4"><span id="lblParte">Armador / responsável</span><input id="fParte" placeholder="Edmar" oninput="atualizar()" /></label>
+          <label class="f c3">Cor da etiqueta
+            <select id="fCor" onchange="atualizar()">
+              <option value="">Sem cor</option><option>Azul</option><option>Verde</option><option>Amarela</option><option>Vermelha</option>
+              <option>Laranja</option><option>Branca</option><option>Rosa</option><option>Roxa</option><option>Preta</option>
+            </select>
+          </label>
+          <label class="f c3">Data<input id="fData" type="date" onchange="atualizar()" /></label>
+          <label class="f c6" id="boxObra">Obra / endereço de entrega<input id="fObra" placeholder="opcional" oninput="atualizar()" /></label>
+          <label class="f c4">Motorista<input id="fMotorista" placeholder="em branco = preencher à mão" oninput="atualizar()" /></label>
+          <label class="f c2">Placa / veículo<input id="fPlaca" class="num" placeholder="opcional" oninput="atualizar()" /></label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Elementos</h2>
+        <div id="itens"></div>
+        <div class="actions" style="margin-top:12px">
+          <button class="btn-ghost" onclick="addItem('pilar')">+ Pilar</button>
+          <button class="btn-ghost" onclick="addItem('viga')">+ Viga</button>
+          <button class="btn-ghost" onclick="addItem('baldrame')">+ Baldrame</button>
+          <button class="btn-ghost" onclick="addItem('sapata')">+ Sapata</button>
+          <button class="btn-ghost" onclick="addItem('estaca')">+ Estaca</button>
+          <button class="btn-ghost" onclick="addItem('outro')">+ Outro</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Salvar e imprimir</h2>
+        <div class="actions wide">
+          <button class="btn btn-sky" onclick="imprimir()">🖨 Imprimir / PDF</button>
+          <button class="btn-ghost" onclick="salvar()">Salvar</button>
+          <button class="btn-ghost" id="btnVirar" onclick="virarEntrega()">Gerar ficha de entrega</button>
+          <button class="btn-ghost" onclick="novaFicha()">Nova</button>
+        </div>
+        <p class="hint">Para PDF, escolha "Salvar como PDF" na janela de impressão. As fichas salvas ficam neste computador.</p>
+        <h2 style="margin-top:16px">Fichas salvas</h2>
+        <ul class="saved-list" id="salvas"></ul>
+      </section>
+    </div>
+
+    <!-- PRÉVIA -->
+    <div class="preview-wrap">
+      <div class="preview-bar"><span>Prévia (A4)</span><span class="spacer"></span><span id="pvInfo"></span></div>
+      <div class="sheet-scale" id="sheetScale"><div class="sheet" id="sheet"></div></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status"></div>
+  <script src="fichas.js?v=2026-12-02"></script>
+</body>
+</html>
