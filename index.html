@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@400;600;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=2026-12-01-pedidos2" />
+  <link rel="stylesheet" href="style.css?v=2026-12-02-analises" />
 </head>
 <body>
 
@@ -218,6 +218,62 @@
         </table>
       </div>
     </div>
+
+    <div class="panel analise-panel">
+      <div class="panel-header">
+        <span class="panel-title">Previsão de Término da Carteira por Bitola — <span id="forecastPeriod">—</span></span>
+      </div>
+      <div class="analise-summary" id="forecastSummary"></div>
+      <div class="table-container">
+        <table class="analise-table">
+          <thead>
+            <tr>
+              <th>Bitola</th>
+              <th>Carteira restante</th>
+              <th>Ritmo por dia útil</th>
+              <th>Dias úteis p/ terminar</th>
+              <th>Previsão de término</th>
+              <th>Para fechar no mês (por dia)</th>
+              <th>Situação</th>
+            </tr>
+          </thead>
+          <tbody id="forecastBody"></tbody>
+        </table>
+      </div>
+      <p class="panel-note">O ritmo é o produzido no mês dividido pelos dias úteis já trabalhados. Se a bitola ainda não produziu no mês, usa a média dos últimos meses. Considera o mesmo mix de máquinas de hoje.</p>
+    </div>
+
+    <div class="bottom-grid analise-panel">
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Pareto dos Motivos de Parada — <span id="paretoPeriod">—</span></span>
+        </div>
+        <div class="pareto-list" id="paretoList" role="table" aria-label="Horas paradas por motivo"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <span class="panel-title">Confiabilidade por Máquina — <span id="reliabilityPeriod">—</span></span>
+        </div>
+        <div class="table-container">
+          <table class="analise-table">
+            <thead>
+              <tr>
+                <th>Máquina</th>
+                <th>Horas paradas</th>
+                <th>Paradas</th>
+                <th>Falhas</th>
+                <th title="Tempo médio para reparo: horas de falha ÷ nº de falhas">MTTR</th>
+                <th title="Tempo médio entre falhas: horas trabalhadas ÷ nº de falhas">MTBF</th>
+                <th title="Disponibilidade">Disp.</th>
+              </tr>
+            </thead>
+            <tbody id="reliabilityBody"></tbody>
+          </table>
+        </div>
+        <p class="panel-note">Falha = Manutenção Corretiva ou Ajuste Elétrico / Rolo. MTTR menor e MTBF maior são melhores. Disponibilidade sobre 8 h por dia útil já trabalhado.</p>
+      </div>
+    </div>
   </section>
 
   <!-- ABA 3: PRODUÇÃO SEMANAL -->
@@ -349,6 +405,9 @@
               <option value="Setup / Troca de Bitola">Setup / Troca de Bitola</option>
               <option value="Falta de Matéria-Prima">Falta de Matéria-Prima</option>
               <option value="Ajuste Elétrico / Rolo">Ajuste Elétrico / Rolo</option>
+              <option value="Falta de Operador">Falta de Operador</option>
+              <option value="Manutenção Preventiva">Manutenção Preventiva</option>
+              <option value="Outro">Outro</option>
             </select>
           </div>
         </div>
@@ -652,6 +711,29 @@
     <div id="pedidosContent" hidden>
       <div class="kpi-grid" id="pedidosKpis"></div>
 
+      <div class="panel analise-panel" id="prazoPanel">
+        <div class="panel-header">
+          <span class="panel-title">Alerta de Prazo</span>
+          <span class="pedidos-updated" id="prazoOtif"></span>
+        </div>
+        <div class="analise-summary" id="prazoSummary"></div>
+        <div class="table-container">
+          <table class="analise-table prazo-table">
+            <thead>
+              <tr>
+                <th>Pedido</th>
+                <th>Etapa atual</th>
+                <th>Etapas restantes</th>
+                <th>Previsão de entrega</th>
+                <th>Situação</th>
+              </tr>
+            </thead>
+            <tbody id="prazoBody"></tbody>
+          </table>
+        </div>
+        <p class="panel-note">Em risco = faltam menos dias úteis até a entrega do que etapas a cumprir. Atenção = vence em até 7 dias.</p>
+      </div>
+
       <div class="panel">
         <div class="panel-header">
           <span class="panel-title">Pedidos por etapa · Trello</span>
@@ -659,6 +741,7 @@
             <input type="search" id="pedidosBusca" class="pedidos-search" placeholder="Buscar PLAN, pessoa…" oninput="renderPedidos()" aria-label="Buscar pedido" />
             <span class="pedidos-updated" id="pedidosUpdated"></span>
             <button class="btn-outline" onclick="loadPedidos(true)">Atualizar</button>
+            <a class="btn-outline" href="bipar.html" target="_blank" rel="noopener" title="Tela do celular para bipar etiquetas">📱 Bipar etiquetas</a>
             <button class="btn-login" data-requires="edit" onclick="openNovoPedido()">+ Novo pedido</button>
           </div>
         </div>
@@ -669,7 +752,9 @@
     <iframe id="pedidoPrintFrame" class="pedido-print-frame" title="Impressão de etiquetas" tabindex="-1" aria-hidden="true"></iframe>
   </section>
 
-  <script src="app.js?v=2026-12-01-pedidos2"></script>
-  <script src="pedidos.js?v=2026-12-01d"></script>
+  <script src="app.js?v=2026-12-02-analises"></script>
+  <script src="analises.js?v=2026-12-02"></script>
+  <script src="etiquetas.js?v=2026-12-02"></script>
+  <script src="pedidos.js?v=2026-12-02b"></script>
 </body>
 </html>

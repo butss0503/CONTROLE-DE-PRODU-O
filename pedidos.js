@@ -141,6 +141,9 @@ function renderPedidos() {
   const upd = document.getElementById('pedidosUpdated');
   if (!board || !kpis) return;
 
+  const prazoPanel = document.getElementById('prazoPanel');
+  if (prazoPanel) prazoPanel.hidden = !pedidosData;
+
   if (!pedidosData) {
     kpis.innerHTML = '';
     board.innerHTML = pedidosError
@@ -170,6 +173,8 @@ function renderPedidos() {
       <div class="kpi-value">${k.value}</div>
       <div class="kpi-sub">${escapeHtml(k.sub)}</div>
     </div>`).join('');
+
+  renderPrazoAlert(pedidos, ativas, finais);
 
   const q = (document.getElementById('pedidosBusca') || {}).value || '';
   const editable = canEdit();
@@ -203,6 +208,80 @@ function renderPedidos() {
   if (upd) {
     const t = new Date(pedidosData.loadedAt);
     upd.textContent = 'Atualizado às ' + t.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  }
+}
+
+// ---------- Alerta de prazo ----------
+// Dias úteis entre hoje e a data (negativo = já passou).
+function pedidoWorkdaysUntil(dueIso) {
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  const due = new Date(dueIso); due.setHours(0, 0, 0, 0);
+  const sign = due >= today ? 1 : -1;
+  let n = 0;
+  const d = new Date(today);
+  while ((sign > 0 && d < due) || (sign < 0 && d > due)) {
+    d.setDate(d.getDate() + sign);
+    if (WORK_WEEKDAYS.includes(d.getDay())) n += sign;
+  }
+  return n;
+}
+
+function renderPrazoAlert(pedidos, ativas, finais) {
+  const body = document.getElementById('prazoBody');
+  const summary = document.getElementById('prazoSummary');
+  const otifEl = document.getElementById('prazoOtif');
+  if (!body || !summary) return;
+
+  const idx = new Map(ativas.map((l, i) => [l.id, i]));
+  const emAndamento = pedidos.filter(c => idx.has(c.idList));
+  const semData = emAndamento.filter(c => !c.due);
+
+  const linhas = emAndamento.filter(c => c.due && !c.dueComplete).map(c => {
+    const stage = idx.get(c.idList);
+    const restantes = ativas.length - 1 - stage;
+    const diasUteis = pedidoWorkdaysUntil(c.due);
+    const due = pedidoDueInfo(c);
+    let tone, label, ordem;
+    if (due.days < 0) { tone = 'bad'; label = 'Atrasado'; ordem = 0; }
+    else if (diasUteis < restantes) { tone = 'bad'; label = 'Em risco'; ordem = 1; }
+    else if (due.days <= 7) { tone = 'warn'; label = 'Atenção'; ordem = 2; }
+    else return null;
+    return { c, stage, restantes, diasUteis, due, tone, label, ordem };
+  }).filter(Boolean).sort((a, b) => a.ordem - b.ordem || a.due.days - b.due.days);
+
+  const nAtras = linhas.filter(l => l.ordem === 0).length;
+  const nRisco = linhas.filter(l => l.ordem === 1).length;
+  const nAtenc = linhas.filter(l => l.ordem === 2).length;
+  summary.innerHTML = `
+    <span class="chip ${nAtras ? 'chip-bad' : 'chip-ok'}">${nAtras} atrasado${nAtras === 1 ? '' : 's'}</span>
+    <span class="chip ${nRisco ? 'chip-bad' : 'chip-ok'}">${nRisco} em risco</span>
+    <span class="chip ${nAtenc ? 'chip-warn' : 'chip-ok'}">${nAtenc} vence${nAtenc === 1 ? '' : 'm'} em 7 dias</span>
+    ${semData.length ? `<span class="chip chip-warn">${semData.length} sem data de entrega</span> <span class="cell-note">sem data não dá para acompanhar o prazo</span>` : ''}`;
+
+  body.innerHTML = linhas.length ? linhas.map(l => `
+    <tr>
+      <td><strong>${l.c.url ? `<a href="${escapeHtml(l.c.url)}" target="_blank" rel="noopener">${escapeHtml(l.c.name)}</a>` : escapeHtml(l.c.name)}</strong></td>
+      <td>${escapeHtml(ativas[l.stage].name)} <span class="cell-note">${l.stage + 1}/${ativas.length}</span></td>
+      <td class="num">${l.restantes}</td>
+      <td class="num">${escapeHtml(l.due.text)}${l.diasUteis >= 0 ? ` <span class="cell-note">${l.diasUteis} d úteis</span>` : ''}</td>
+      <td><span class="chip chip-${l.tone}">${escapeHtml(l.label)}</span></td>
+    </tr>`).join('')
+    : `<tr><td colspan="5" class="empty-cell">Nenhum pedido atrasado ou perto do prazo.</td></tr>`;
+
+  // Entregas no prazo (últimos 30 dias), aproximado pela última movimentação do cartão concluído.
+  if (otifEl) {
+    const concluidoIds = new Set(finais.filter(f => /conclu/i.test(f.name)).map(f => f.id));
+    const limite = Date.now() - 30 * 86400000;
+    const entregues = pedidos.filter(c => concluidoIds.has(c.idList) && c.due && c.lastActivity && new Date(c.lastActivity).getTime() >= limite);
+    const noPrazo = entregues.filter(c => {
+      const fim = new Date(c.lastActivity); fim.setHours(0, 0, 0, 0);
+      const due = new Date(c.due); due.setHours(0, 0, 0, 0);
+      return fim <= due;
+    });
+    otifEl.textContent = entregues.length
+      ? `No prazo (30 dias): ${Math.round((noPrazo.length / entregues.length) * 100)}% · ${noPrazo.length} de ${entregues.length}`
+      : 'No prazo (30 dias): sem entregas com data';
+    otifEl.title = 'Aproximado: compara a previsão de entrega com a última movimentação do cartão em Concluído.';
   }
 }
 
@@ -250,6 +329,13 @@ function renderPedidoCard(c, { next, editable, allLists }) {
       </select>
     </div>` : '';
 
+  const etq = pedidosData && pedidosData.etq && pedidosData.etq[c.id];
+  const rastreio = etq && etq.total ? `
+    <div class="pedido-etq" title="Feixes bipados no celular">
+      <span class="${etq.prod === etq.total ? 'is-done' : ''}">Produzido <strong>${etq.prod}/${etq.total}</strong></span>
+      <span class="${etq.carga === etq.total ? 'is-done' : ''}">Carregado <strong>${etq.carga}/${etq.total}</strong></span>
+    </div>` : '';
+
   return `
     <article class="pedido-card ${due.cls === 'late' ? 'is-late' : ''} ${busy ? 'is-busy' : ''}">
       <div class="pedido-top">
@@ -258,6 +344,7 @@ function renderPedidoCard(c, { next, editable, allLists }) {
       </div>
       ${labels ? `<div class="pedido-labels">${labels}</div>` : ''}
       ${checklist}
+      ${rastreio}
       <div class="pedido-pdf">${pdf}</div>
       ${actions}
       ${busy || pedidosSaving.get(c.id) ? '<div class="pedido-busy">Salvando no Trello…</div>' : ''}
@@ -372,6 +459,18 @@ async function onPedidoPdfChosen(input) {
     r => r.moved ? 'PDF anexado e pedido enviado para produção.' : (r.replaced ? 'PDF de etiquetas substituído.' : 'PDF de etiquetas anexado.'), 16);
 }
 
+// Cadastro em segundo plano: a impressão não espera a nuvem.
+async function registrarEtiquetas(cardId, cardName, labels) {
+  if (!canScan()) return;
+  const r = await cloudAction({ action: 'etqRegistrar', token: sessionToken(), cardId, cardName, labels }, { attempts: 12 });
+  if (r.status === 'ok') {
+    showToast(`${labels.length} etiquetas prontas para bipar (${cardName}).`);
+    loadPedidos(true, { quiet: true });
+  } else {
+    showToast('Etiquetas impressas, mas o cadastro para bipagem falhou: ' + (r.message || 'tente imprimir de novo.'), 'warn');
+  }
+}
+
 async function printPedidoPdf(cardId) {
   const card = pedidosData && pedidosData.cards.find(c => c.id === cardId);
   pedidosBusy.add(cardId);
@@ -387,8 +486,22 @@ async function printPedidoPdf(cardId) {
       return uiAlert((r && r.message) || 'Não foi possível abrir o PDF.');
     }
     const bin = atob(r.base64);
-    const bytes = new Uint8Array(bin.length);
+    let bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+
+    // Põe o QR de rastreio em cada etiqueta e cadastra as etiquetas para a bipagem.
+    try {
+      const prep = await etqPrepararPdf(bytes);
+      if (prep.labels.length) {
+        bytes = prep.bytes;
+        registrarEtiquetas(cardId, card ? card.name : '', prep.labels);
+      } else {
+        showToast('Não achei Pedido/Seq no PDF: imprimindo sem QR de rastreio.', 'warn');
+      }
+    } catch (e) {
+      console.error('QR de rastreio', e);
+      showToast('Não deu para pôr o QR de rastreio: imprimindo o PDF original.', 'warn');
+    }
     const blobUrl = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
     const frame = document.getElementById('pedidoPrintFrame');
     frame.onload = () => {

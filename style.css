@@ -1167,3 +1167,57 @@ body:not(.can-edit) [data-requires="edit"] { display: none !important; }
 .form-check:has(input:checked) { background: color-mix(in srgb, var(--lc) 30%, transparent); border-color: var(--lc); }
 .ui-form .form-row .form-check input[type="checkbox"] { width: 14px; height: 14px; min-height: 0; padding: 0; margin: 0; border: 0; flex: none; background: none; box-shadow: none; accent-color: var(--lc); }
 .ui-form input[type="file"] { font-size: 0.82rem; color: var(--text-2); }
+
+/* ------------------------------------------- ANÁLISES DE PCP (previsão, paradas, prazo) */
+.analise-panel { margin-top: 16px; }
+#prazoPanel { margin-top: 0; margin-bottom: 16px; }
+.analise-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; font-size: 0.86rem; color: var(--text-2); }
+.analise-summary strong { font-family: var(--font-num); color: var(--text); }
+.panel-note { margin-top: 12px; font-size: 0.76rem; color: var(--mute); line-height: 1.45; }
+td.num, .pareto-row .num { font-family: var(--font-num); text-align: right; white-space: nowrap; }
+.cell-note { font-family: var(--font-ui); font-size: 0.72rem; color: var(--mute); font-weight: 400; }
+.empty-cell { padding: 18px 4px; text-align: center; color: var(--mute); font-size: 0.86rem; }
+td a { color: var(--ga-sky-hi); text-decoration: none; }
+td a:hover { text-decoration: underline; }
+
+.chip { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.72rem; font-weight: 700; white-space: nowrap; }
+.chip-ok { background: var(--ok-soft); color: var(--ok); }
+.chip-warn { background: var(--warn-soft); color: var(--warn); }
+.chip-bad { background: var(--bad-soft); color: var(--bad); }
+
+.pareto-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 2.4fr) 70px 64px 76px 84px;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.86rem;
+}
+.pareto-head { padding-top: 0; font-size: 0.7rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--mute); }
+.pareto-head span:not(:first-child) { text-align: right; }
+.pareto-reason { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-weight: 600; }
+.pareto-bar { display: block; height: 6px; background: var(--surface-3); border-radius: 999px; overflow: hidden; }
+.pareto-bar i { display: block; height: 100%; border-radius: 999px; background: var(--mute); }
+.pareto-row.is-vital .pareto-bar i { background: var(--warn); box-shadow: 0 0 8px rgba(251, 191, 36, 0.35); }
+.pareto-row.is-vital .pareto-reason { color: var(--text); }
+.pareto-row.is-unknown .pareto-reason { color: var(--mute); font-style: italic; }
+
+@media (max-width: 760px) {
+  .pareto-row { grid-template-columns: minmax(110px, 1fr) 62px 52px; }
+  .pareto-row > :nth-child(4), .pareto-row > :nth-child(5) { display: none; }
+}
+
+@media print {
+  .chip, .cell-note, .pareto-row { color: #111 !important; }
+  #prazoPanel { display: none !important; }
+}
+.analise-table th:not(:first-child):not(:last-child) { text-align: right; }
+.prazo-table th:nth-child(2) { text-align: left; }
+.pareto-row.is-unknown .pareto-bar i { background: var(--mute); box-shadow: none; }
+
+/* Progresso da bipagem no cartão do pedido */
+.pedido-etq { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0 2px; font-size: 0.74rem; color: var(--mute); }
+.pedido-etq strong { font-family: var(--font-num); color: var(--text-2); }
+.pedido-etq .is-done, .pedido-etq .is-done strong { color: var(--ok); }
+a.btn-outline { text-decoration: none; display: inline-flex; align-items: center; }

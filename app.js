@@ -268,11 +268,12 @@ function toggleTvMode() {
 // viewer (só consulta). A senha é conferida pelo Apps Script; o navegador só
 // guarda um token de sessão aleatório (expira após 6 h sem uso).
 const SESSION_KEY = 'GRANDE_ACO_SESSION_V1';
-const ROLE_LABELS = { admin: 'Administrador', pcp: 'PCP', viewer: 'Visualizador' };
+const ROLE_LABELS = { admin: 'Administrador', pcp: 'PCP', viewer: 'Visualizador', operador: 'Operador' };
 const ROLE_DESCRIPTIONS = {
   admin: 'Faz tudo e gerencia usuários',
   pcp: 'Lança, edita e exclui produção e sucata',
-  viewer: 'Só consulta'
+  viewer: 'Só consulta',
+  operador: 'Bipa etiquetas no celular (produção e carregamento)'
 };
 const MIN_PASSWORD_LENGTH = 6;
 
@@ -304,6 +305,12 @@ function sessionToken() {
 function canEdit() {
   const u = currentUser();
   return !!u && !u.mustChange && (u.role === 'admin' || u.role === 'pcp');
+}
+
+// Pode bipar etiquetas e cadastrar as etiquetas impressas.
+function canScan() {
+  const u = currentUser();
+  return !!u && !u.mustChange && ['admin', 'pcp', 'operador'].includes(u.role);
 }
 
 function isAdmin() {
@@ -836,7 +843,7 @@ function formatDateTimeShort(ms) {
   return new Date(ms).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit', hour: '2-digit', minute: '2-digit' });
 }
 
-const ROLE_OPTIONS = ['pcp', 'viewer', 'admin'].map(r => ({ value: r, label: `${ROLE_LABELS[r]} — ${ROLE_DESCRIPTIONS[r]}` }));
+const ROLE_OPTIONS = ['pcp', 'operador', 'viewer', 'admin'].map(r => ({ value: r, label: `${ROLE_LABELS[r]} — ${ROLE_DESCRIPTIONS[r]}` }));
 
 async function openUsersManager() {
   if (!(await requireAdminAuth())) return;
@@ -3365,6 +3372,7 @@ function renderAll() {
   renderKPIsAndStatus();
   renderTables();
   renderCharts();
+  if (typeof renderAnalises === 'function') renderAnalises();
 }
 
 window.addEventListener('online', () => {

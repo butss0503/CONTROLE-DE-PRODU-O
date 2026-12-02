@@ -1,0 +1,487 @@
+// =========================================================================
+// BIPAGEM DE ETIQUETAS (celular)
+//   Produção     → o operador bipa o feixe pronto (baixa: quem, máquina, hora)
+//   Carregamento → bipa cada feixe que sobe no caminhão (contador + faltantes)
+// A tela decide na hora (bipe + cor) com a lista do pedido já baixada e manda
+// as bipagens para a nuvem em lotes; sem internet elas esperam na fila.
+// =========================================================================
+
+// Mesmos valores do dashboard (app.js).
+const DEFAULT_CLOUD_URL = "https://script.google.com/macros/s/AKfycbxEgRmd7Z4TXB2sIvFTmmh3-Sx0tXQhlmYxSCvL28ZhZ1NIher81lydZC0eAlb4RUpD_w/exec";
+const CUSTOM_URL_KEY = 'GRANDE_ACO_CUSTOM_GAS_URL_V9';
+const SESSION_KEY = 'GRANDE_ACO_SESSION_V1';
+const MAQUINAS = ['ES02', 'EB10', 'EB12', '20B', 'PT 32'];   // igual a MACHINE_CATALOG em app.js
+
+const FILA_KEY = 'GA_BIPAR_FILA_V1';
+const PREFS_KEY = 'GA_BIPAR_PREFS_V1';
+const RECENTES_KEY = 'GA_BIPAR_RECENTES_V1';
+const MESMO_QR_MS = 2500;       // a câmera lê o mesmo QR várias vezes: ignora repetição nesse intervalo
+const ENVIO_MS = 1500;          // intervalo entre envios da fila
+const LOTE_MAX = 200;
+
+let sessao = lerJSON(SESSION_KEY, null);
+let prefs = Object.assign({ modo: 'prod', maquina: '', carga: '', pedido: '' }, lerJSON(PREFS_KEY, {}));
+let fila = lerJSON(FILA_KEY, []);
+let recentes = lerJSON(RECENTES_KEY, []);
+const pedidos = {};             // ped → { labels: Map(seq → etiqueta), carregando: Promise }
+let ultimoQr = { texto: '', em: 0 };
+let enviando = false;
+let senhaDigitada = '';
+
+// ----------------------------------------------------------------- utilidades
+function lerJSON(key, padrao) {
+  try { const v = JSON.parse(localStorage.getItem(key) || 'null'); return v === null ? padrao : v; } catch (e) { return padrao; }
+}
+function gravar(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) {} }
+function $(id) { return document.getElementById(id); }
+function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function hora(ms) { return ms ? new Date(ms).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''; }
+function kg(v) { return Number(v || 0).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' kg'; }
+function randomHex(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return Array.from(a, b => b.toString(16).padStart(2, '0')).join(''); }
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function cloudUrl() { return localStorage.getItem(CUSTOM_URL_KEY) || DEFAULT_CLOUD_URL; }
+
+function jsonp(params) {
+  return new Promise((resolve, reject) => {
+    const cb = 'ga_b_' + Date.now() + '_' + Math.floor(Math.random() * 1e5);
+    const q = Object.keys(params).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(params[k])).join('&');
+    const base = cloudUrl();
+    const s = document.createElement('script');
+    const timer = setTimeout(() => { fim(); reject(new Error('timeout')); }, 12000);
+    function fim() { clearTimeout(timer); delete window[cb]; s.remove(); }
+    window[cb] = d => { fim(); resolve(d); };
+    s.onerror = () => { fim(); reject(new Error('rede')); };
+    s.src = `${base}${base.includes('?') ? '&' : '?'}${q}&callback=${cb}&t=${Date.now()}`;
+    document.body.appendChild(s);
+  });
+}
+
+// POST sem resposta legível (no-cors) + leitura do resultado por GET.
+async function acao(payload, tentativas = 10) {
+  if (!navigator.onLine) return { status: 'error', code: 'offline', message: 'Sem internet.' };
+  const opId = 'bip_' + randomHex(12);
+  try {
+    await fetch(cloudUrl(), { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ ...payload, opId }) });
+  } catch (e) {}
+  for (let i = 0; i < tentativas; i++) {
+    try { const r = await jsonp({ action: 'result', opId }); if (r && !r.pending) return r; } catch (e) {}
+    await sleep(Math.min(500 + i * 300, 2000));
+  }
+  return { status: 'error', code: 'noresponse', message: 'A nuvem não respondeu.' };
+}
+
+// ----------------------------------------------------------------- login
+function mostrarLogin(msg) {
+  $('app').hidden = true;
+  $('loginCard').hidden = false;
+  $('btnSair').hidden = true;
+  $('whoName').textContent = '';
+  if (msg) $('loginMsg').textContent = msg;
+  pararCamera();
+}
+
+async function entrar() {
+  const err = $('loginError');
+  const btn = $('btnEntrar');
+  err.textContent = '';
+  btn.disabled = true;
+  try {
+    // Senha provisória: troca antes de continuar.
+    if (!$('newPassBox').hidden) {
+      const nova = $('loginNewPass').value;
+      if (nova.length < 6) { err.textContent = 'A nova senha precisa ter pelo menos 6 caracteres.'; return; }
+      const r = await acao({ action: 'changePassword', token: sessao.token, currentPassword: senhaDigitada, newPassword: nova });
+      if (r.status !== 'ok') { err.textContent = r.message || 'Não foi possível trocar a senha.'; return; }
+      sessao = { token: sessao.token, user: r.user };
+      gravar(SESSION_KEY, sessao);
+      $('newPassBox').hidden = true;
+      return abrirApp();
+    }
+    const username = $('loginUser').value.trim().toLowerCase();
+    const password = $('loginPass').value;
+    if (!username || !password) { err.textContent = 'Preencha usuário e senha.'; return; }
+    const token = randomHex(32);
+    const r = await acao({ action: 'login', username, password, token });
+    if (r.status !== 'ok') { err.textContent = r.message || 'Não foi possível entrar.'; return; }
+    sessao = { token, user: r.user };
+    gravar(SESSION_KEY, sessao);
+    if (r.user.mustChange) {
+      senhaDigitada = password;
+      $('newPassBox').hidden = false;
+      $('loginMsg').textContent = 'Primeiro acesso: crie sua senha.';
+      btn.textContent = 'Salvar senha';
+      return;
+    }
+    abrirApp();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function sair() {
+  if (fila.length && !confirm(`Ainda há ${fila.length} bipagem(ns) para enviar. Sair mesmo assim? Elas serão enviadas quando alguém entrar neste celular.`)) return;
+  const token = sessao && sessao.token;
+  sessao = null;
+  localStorage.removeItem(SESSION_KEY);
+  if (token) acao({ action: 'logout', token }, 2);
+  $('btnEntrar').textContent = 'Entrar';
+  mostrarLogin('Use o mesmo usuário e senha do dashboard.');
+}
+
+function abrirApp() {
+  const u = sessao.user;
+  if (!['admin', 'pcp', 'operador'].includes(u.role)) {
+    return mostrarLogin('Seu perfil (' + u.role + ') não pode bipar. Peça ao administrador o perfil Operador ou PCP.');
+  }
+  $('loginCard').hidden = true;
+  $('app').hidden = false;
+  $('btnSair').hidden = false;
+  $('whoName').textContent = u.name;
+  setModo(prefs.modo);
+  carregarListaPedidos();
+  renderRecentes();
+  atualizarSync();
+}
+
+// ----------------------------------------------------------------- modo e preferências
+function salvarPrefs() {
+  prefs.maquina = $('selMaquina').value;
+  prefs.carga = $('inpCarga').value.trim();
+  gravar(PREFS_KEY, prefs);
+}
+
+function setModo(modo) {
+  prefs.modo = modo === 'carga' ? 'carga' : 'prod';
+  gravar(PREFS_KEY, prefs);
+  $('modeProd').setAttribute('aria-pressed', prefs.modo === 'prod');
+  $('modeCarga').setAttribute('aria-pressed', prefs.modo === 'carga');
+  $('prodSetup').hidden = prefs.modo !== 'prod';
+  $('cargaSetup').hidden = prefs.modo !== 'carga';
+  $('faltamCard').hidden = prefs.modo !== 'carga' || !prefs.pedido;
+  if (prefs.modo === 'carga' && prefs.pedido) escolherPedido(prefs.pedido);
+  resultado('', prefs.modo === 'prod' ? 'Aponte para o QR “RASTREIO”' : 'Bipe cada feixe que sobe no caminhão',
+    prefs.modo === 'prod' ? 'Bipe o feixe quando terminar de produzir.' : 'O contador mostra quantos já subiram e quais faltam.');
+}
+
+async function carregarListaPedidos() {
+  try {
+    const r = await jsonp({ action: 'etqPedidos', token: sessao.token });
+    if (r.code === 'auth') return mostrarLogin('Sua sessão expirou. Entre de novo.');
+    if (r.status !== 'ok') return;
+    const sel = $('selPedido');
+    const atual = prefs.pedido;
+    sel.innerHTML = '<option value="">Bipe a 1ª etiqueta…</option>' + r.pedidos.map(p =>
+      `<option value="${esc(p.ped)}">${esc(p.cartao || 'Ped ' + p.ped)} · ${p.carga}/${p.total}</option>`).join('');
+    if (atual && !r.pedidos.some(p => p.ped === atual)) sel.insertAdjacentHTML('beforeend', `<option value="${esc(atual)}">Ped ${esc(atual)}</option>`);
+    sel.value = atual || '';
+  } catch (e) {}
+}
+
+// Baixa (uma vez) as etiquetas de um pedido com a situação de cada uma.
+function carregarPedido(ped, forcar = false) {
+  const p = pedidos[ped] || (pedidos[ped] = { labels: null, carregando: null, cartao: '' });
+  if (p.carregando && !forcar) return p.carregando;
+  p.carregando = jsonp({ action: 'etqPedido', token: sessao.token, ped }).then(r => {
+    if (r.code === 'auth') { mostrarLogin('Sua sessão expirou. Entre de novo.'); throw new Error('auth'); }
+    if (r.status !== 'ok') throw new Error(r.message || 'erro');
+    p.labels = new Map(r.labels.map(l => [l.seq, l]));
+    // Reaplica o que ainda está na fila deste celular.
+    fila.filter(b => b.ped === ped).forEach(b => marcarLocal(p, b));
+    renderCarga();
+    return p;
+  }).catch(e => { p.carregando = null; throw e; });
+  return p.carregando;
+}
+
+function escolherPedido(ped) {
+  prefs.pedido = ped || '';
+  gravar(PREFS_KEY, prefs);
+  $('selPedido').value = prefs.pedido;
+  $('faltamCard').hidden = !prefs.pedido || prefs.modo !== 'carga';
+  renderCarga();
+  if (prefs.pedido) carregarPedido(prefs.pedido, true).catch(() => {});
+}
+
+// ----------------------------------------------------------------- bipagem
+function lerQr(texto) {
+  const m = String(texto || '').trim().match(/^GA\|(\d+)\|(\d+)\|?(\d*)$/);
+  return m ? { ped: m[1], seq: m[2], os: m[3] } : null;
+}
+
+function marcarLocal(p, b) {
+  const l = p.labels && p.labels.get(b.seq);
+  if (!l) return;
+  if (b.modo === 'carga') { l.cargaEm = l.cargaEm || b.em; l.cargaPor = l.cargaPor || sessao.user.name; if (!l.prodEm) l.prodEm = b.em; }
+  else { l.prodEm = l.prodEm || b.em; l.prodPor = l.prodPor || sessao.user.name; l.maquina = l.maquina || b.maquina; }
+}
+
+async function aoLerQr(texto) {
+  const agora = Date.now();
+  if (texto === ultimoQr.texto && agora - ultimoQr.em < MESMO_QR_MS) return;
+  ultimoQr = { texto, em: agora };
+  const q = lerQr(texto);
+  if (!q) return sinal('bad', 'Não é o QR de rastreio', 'Aponte para o QR pequeno escrito “RASTREIO”, não para o QR da máquina.');
+  await bipar(q);
+}
+
+function biparManual() {
+  const nums = ($('inpManual').value.match(/\d+/g) || []);
+  let ped, seq;
+  if (nums.length >= 2) { ped = nums[0]; seq = nums[1]; }
+  else if (nums.length === 1 && prefs.modo === 'carga' && prefs.pedido) { ped = prefs.pedido; seq = nums[0]; }
+  else return sinal('bad', 'Digite pedido e Seq', 'Exemplo: 201244 25413' + (prefs.modo === 'carga' && prefs.pedido ? ' (ou só o Seq)' : ''));
+  $('inpManual').value = '';
+  bipar({ ped, seq, os: '' });
+}
+
+async function bipar(q) {
+  const modo = prefs.modo;
+  if (modo === 'prod' && !prefs.maquina) return sinal('warn', 'Escolha a máquina', 'Selecione a máquina antes de bipar.');
+
+  if (modo === 'carga') {
+    if (!prefs.pedido) escolherPedido(q.ped);
+    else if (q.ped !== prefs.pedido) {
+      return sinal('bad', 'ETIQUETA DE OUTRO PEDIDO', `Esta é do pedido <strong>${esc(q.ped)}</strong>. O carregamento é do pedido <strong>${esc(prefs.pedido)}</strong>. Não suba este feixe.`);
+    }
+  }
+
+  let p = null;
+  try { p = await Promise.race([carregarPedido(q.ped), sleep(4000).then(() => null)]); } catch (e) {}
+  const l = p && p.labels ? p.labels.get(q.seq) : null;
+
+  if (p && p.labels && !l) {
+    return sinal('bad', 'Etiqueta não cadastrada', `Pedido ${esc(q.ped)} · Seq ${esc(q.seq)}. Imprima as etiquetas pelo dashboard para cadastrar.`);
+  }
+  if (l) {
+    const feito = modo === 'carga' ? l.cargaEm : l.prodEm;
+    if (feito) {
+      const quem = modo === 'carga' ? l.cargaPor : [l.prodPor, l.maquina].filter(Boolean).join(' · ');
+      return sinal('warn', modo === 'carga' ? 'Já carregada' : 'Já baixada',
+        `OS ${esc(l.os)} · Seq ${esc(l.seq)} — às ${hora(feito)}${quem ? ' por ' + esc(quem) : ''}.`);
+    }
+  }
+
+  const b = { id: randomHex(6), ped: q.ped, seq: q.seq, modo, maquina: prefs.maquina, carga: prefs.carga, em: Date.now() };
+  fila.push(b);
+  gravar(FILA_KEY, fila);
+  if (p) marcarLocal(p, b);
+  addRecente({ ...b, os: l ? l.os : q.os, bitola: l ? l.bitola : '', peso: l ? l.peso : 0, estado: 'fila' });
+  atualizarSync();
+  renderCarga();
+  if (l) {
+    sinal('ok', modo === 'carga' ? 'Carregada ✓' : 'Baixa feita ✓',
+      `OS <strong>${esc(l.os)}</strong> · Seq <strong>${esc(l.seq)}</strong> · ${esc(l.bitola)} · <strong>${kg(l.peso)}</strong>`);
+  } else {
+    sinal('ok', 'Registrada (sem internet)', `Pedido ${esc(q.ped)} · Seq ${esc(q.seq)}. A conferência acontece quando o sinal voltar.`);
+  }
+  enviarFila();
+}
+
+// ----------------------------------------------------------------- envio da fila
+async function enviarFila() {
+  if (enviando || !fila.length || !sessao) return;
+  enviando = true;
+  atualizarSync();
+  try {
+    const lote = fila.slice(0, LOTE_MAX);
+    const r = await acao({ action: 'etqBipar', token: sessao.token, bipes: lote }, 12);
+    if (r.code === 'auth') { mostrarLogin('Sua sessão expirou. Entre de novo (as bipagens continuam guardadas).'); return; }
+    if (r.status !== 'ok') return;
+    const ids = new Set(lote.map(b => b.id));
+    fila = fila.filter(b => !ids.has(b.id));
+    gravar(FILA_KEY, fila);
+    const porId = new Map((r.results || []).map(x => [x.id, x]));
+    lote.forEach(b => {
+      const x = porId.get(b.id) || { status: 'ok' };
+      atualizarRecente(b.id, x.status === 'ok' ? 'ok' : x.status);
+      if (x.status === 'duplicada') sinal('warn', 'Já tinha sido bipada', `Seq ${esc(b.seq)} já estava ${b.modo === 'carga' ? 'carregada' : 'baixada'} por ${esc(x.por || 'outro celular')} às ${hora(x.em)}.`);
+      if (x.status === 'desconhecida') sinal('bad', 'Etiqueta não cadastrada', `Pedido ${esc(b.ped)} · Seq ${esc(b.seq)} não existe na planilha.`);
+    });
+    const peds = new Set(lote.map(b => b.ped));
+    peds.forEach(ped => { if (pedidos[ped]) carregarPedido(ped, true).catch(() => {}); });
+    if (prefs.modo === 'carga') carregarListaPedidos();
+  } finally {
+    enviando = false;
+    atualizarSync();
+  }
+}
+
+function atualizarSync() {
+  const el = $('syncBadge');
+  el.hidden = false;
+  if (!navigator.onLine) { el.className = 'sync is-off'; el.textContent = fila.length ? `sem internet · ${fila.length} na fila` : 'sem internet'; }
+  else if (fila.length) { el.className = 'sync is-pending'; el.textContent = `enviando ${fila.length}…`; }
+  else { el.className = 'sync is-ok'; el.textContent = 'tudo enviado'; }
+}
+
+// ----------------------------------------------------------------- telas
+function sinal(tipo, titulo, sub) {
+  const box = $('result');
+  box.className = 'result ' + (tipo ? 'is-' + tipo : '');
+  $('resTitle').textContent = titulo;
+  $('resSub').innerHTML = sub || '';
+  const cam = $('cam');
+  cam.classList.remove('flash-ok', 'flash-warn', 'flash-bad');
+  void cam.offsetWidth;
+  cam.classList.add('flash-' + tipo);
+  setTimeout(() => cam.classList.remove('flash-' + tipo), 600);
+  bip(tipo);
+}
+
+function resultado(tipo, titulo, sub) {
+  $('result').className = 'result' + (tipo ? ' is-' + tipo : '');
+  $('resTitle').textContent = titulo;
+  $('resSub').innerHTML = sub;
+}
+
+let audio = null;
+function bip(tipo) {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    const tons = tipo === 'ok' ? [[1250, 0.09]] : tipo === 'warn' ? [[700, 0.12], [700, 0.12]] : [[220, 0.5]];
+    let t = audio.currentTime;
+    tons.forEach(([f, d]) => {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = tipo === 'bad' ? 'square' : 'sine';
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0.25, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + d);
+      o.connect(g).connect(audio.destination);
+      o.start(t); o.stop(t + d);
+      t += d + 0.07;
+    });
+  } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate(tipo === 'ok' ? 60 : tipo === 'warn' ? [80, 60, 80] : [300, 100, 300]);
+}
+
+function renderCarga() {
+  if (prefs.modo !== 'carga') return;
+  const p = prefs.pedido && pedidos[prefs.pedido];
+  const labels = p && p.labels ? [...p.labels.values()] : [];
+  const total = labels.length;
+  const feitos = labels.filter(l => l.cargaEm);
+  const pesoTotal = labels.reduce((a, l) => a + (l.peso || 0), 0);
+  const pesoFeito = feitos.reduce((a, l) => a + (l.peso || 0), 0);
+  $('cargaCount').innerHTML = `${feitos.length}<small> / ${total}</small>`;
+  $('cargaKg').innerHTML = total ? `${kg(pesoFeito)}<br>de ${kg(pesoTotal)}` : (prefs.pedido ? 'carregando…' : '—');
+  const bar = $('cargaBar');
+  bar.classList.toggle('is-done', total > 0 && feitos.length === total);
+  bar.firstElementChild.style.width = (total ? (feitos.length / total) * 100 : 0) + '%';
+
+  const faltam = labels.filter(l => !l.cargaEm).sort((a, b) => Number(a.os) - Number(b.os));
+  $('faltamTitle').textContent = total && !faltam.length ? 'Tudo carregado ✓' : `Faltam ${faltam.length}`;
+  $('faltamList').innerHTML = faltam.length ? faltam.map(l => `
+    <li><div><div class="main">OS ${esc(l.os)} · Seq ${esc(l.seq)}</div>
+      <div class="meta">${esc(l.bitola)} · ${kg(l.peso)}${l.desc ? ' · ' + esc(l.desc) : ''}</div></div>
+      <span class="tag ${l.prodEm ? 'tag-wait' : 'tag-warn'}">${l.prodEm ? 'produzida' : 'sem baixa'}</span></li>`).join('')
+    : `<li class="empty">${total ? 'Todos os feixes deste pedido foram bipados.' : 'Escolha o pedido ou bipe a primeira etiqueta.'}</li>`;
+}
+
+function addRecente(r) {
+  recentes.unshift(r);
+  recentes = recentes.slice(0, 30);
+  gravar(RECENTES_KEY, recentes);
+  renderRecentes();
+}
+
+function atualizarRecente(id, estado) {
+  const r = recentes.find(x => x.id === id);
+  if (r) { r.estado = estado; gravar(RECENTES_KEY, recentes); renderRecentes(); }
+}
+
+function renderRecentes() {
+  const tags = { fila: ['tag-wait', 'enviando'], ok: ['tag-ok', 'salvo'], duplicada: ['tag-warn', 'já bipada'], desconhecida: ['tag-bad', 'não cadastrada'] };
+  $('recentes').innerHTML = recentes.length ? recentes.slice(0, 15).map(r => {
+    const [cls, txt] = tags[r.estado] || tags.fila;
+    return `<li><div><div class="main">${r.modo === 'carga' ? 'Carga' : esc(r.maquina)} · OS ${esc(r.os || '?')} · Seq ${esc(r.seq)}</div>
+      <div class="meta">Ped ${esc(r.ped)} · ${hora(r.em)}${r.peso ? ' · ' + kg(r.peso) : ''}</div></div>
+      <span class="tag ${cls}">${txt}</span></li>`;
+  }).join('') : '<li class="empty">Nenhuma ainda.</li>';
+}
+
+// ----------------------------------------------------------------- câmera
+let stream = null, detector = null, lendo = false, canvas = null, ctx = null;
+
+async function iniciarCamera() {
+  try {
+    // Libera o som no iPhone (o áudio só começa depois de um toque na tela).
+    if (!audio) { audio = new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); }
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  } catch (e) {
+    return sinal('bad', 'Câmera bloqueada', 'Permita o uso da câmera para este site nas configurações do navegador.');
+  }
+  const v = $('video');
+  v.srcObject = stream;
+  await v.play();
+  $('btnStart').hidden = true;
+  const track = stream.getVideoTracks()[0];
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  $('btnTorch').hidden = !caps.torch;
+  if ('BarcodeDetector' in window) {
+    try {
+      const formatos = await window.BarcodeDetector.getSupportedFormats();
+      if (formatos.includes('qr_code')) detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+    } catch (e) {}
+  }
+  lendo = true;
+  loopLeitura();
+}
+
+function pararCamera() {
+  lendo = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  const b = $('btnStart');
+  if (b) b.hidden = false;
+}
+
+let lanterna = false;
+async function alternarLanterna() {
+  if (!stream) return;
+  lanterna = !lanterna;
+  try { await stream.getVideoTracks()[0].applyConstraints({ advanced: [{ torch: lanterna }] }); } catch (e) {}
+}
+
+async function loopLeitura() {
+  const v = $('video');
+  while (lendo) {
+    if (v.readyState >= 2) {
+      try {
+        let texto = null;
+        if (detector) {
+          const r = await detector.detect(v);
+          if (r.length) texto = r[0].rawValue;
+        } else if (window.jsQR) {
+          const w = 640, h = Math.round(640 * v.videoHeight / v.videoWidth) || 480;
+          if (!canvas) { canvas = document.createElement('canvas'); ctx = canvas.getContext('2d', { willReadFrequently: true }); }
+          canvas.width = w; canvas.height = h;
+          ctx.drawImage(v, 0, 0, w, h);
+          const img = ctx.getImageData(0, 0, w, h);
+          const r = window.jsQR(img.data, w, h, { inversionAttempts: 'dontInvert' });
+          if (r) texto = r.data;
+        }
+        if (texto) await aoLerQr(texto);
+      } catch (e) {}
+    }
+    await sleep(110);
+  }
+}
+
+// ----------------------------------------------------------------- início
+window.addEventListener('online', () => { atualizarSync(); enviarFila(); });
+window.addEventListener('offline', atualizarSync);
+document.addEventListener('visibilitychange', () => { if (document.hidden) pararCamera(); });
+$('inpManual').addEventListener('keydown', e => { if (e.key === 'Enter') biparManual(); });
+$('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') entrar(); });
+
+$('selMaquina').innerHTML = '<option value="">Escolha…</option>' + MAQUINAS.map(m => `<option>${esc(m)}</option>`).join('');
+$('selMaquina').value = prefs.maquina;
+$('inpCarga').value = prefs.carga;
+
+setInterval(enviarFila, ENVIO_MS);
+if (sessao && sessao.token && sessao.user && !sessao.user.mustChange) {
+  abrirApp();
+  jsonp({ action: 'session', token: sessao.token }).then(r => { if (r && r.ok === false) mostrarLogin('Sua sessão expirou. Entre de novo.'); }).catch(() => {});
+} else {
+  mostrarLogin();
+}

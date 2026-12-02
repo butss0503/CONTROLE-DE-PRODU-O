@@ -28,6 +28,7 @@ const MAX_APPLIED_OP_IDS = 300;
 // Perfis:  admin  → tudo + gerenciar usuários
 //          pcp    → lançar, editar e excluir dados de produção/sucata
 //          viewer → só consulta (pode trocar a própria senha)
+//          operador → só bipa etiquetas no celular (produção e carregamento)
 //
 // Primeiro uso: se não existir nenhum usuário, é criado o usuário "admin" com
 // senha provisória = PIN antigo do PCP (ou 1234). No primeiro acesso o sistema
@@ -35,7 +36,7 @@ const MAX_APPLIED_OP_IDS = 300;
 // ============================================================================
 const USERS_PROPERTY = 'PCP_USERS';
 const LEGACY_PIN_PROPERTY = 'PCP_PIN';
-const ROLES = ['admin', 'pcp', 'viewer'];
+const ROLES = ['admin', 'pcp', 'viewer', 'operador'];
 const HASH_ROUNDS = 300;
 const MIN_PASSWORD_LENGTH = 6;
 const SESSION_SECONDS = 21600;       // 6 h sem uso → precisa entrar de novo
@@ -396,6 +397,11 @@ function doGet(e) {
       return respond_(handlePedidosGet_(sheet, params), callback);
     }
 
+    // Etiquetas e rastreio (qualquer usuário logado).
+    if (params.action === 'etqPedido' || params.action === 'etqPedidos') {
+      return respond_(handleEtqGet_(sheet, params), callback);
+    }
+
     // PDF de etiquetas de um pedido (qualquer usuário logado).
     if (params.action === 'etiquetaPdf') {
       return respond_(handleEtiquetaPdfGet_(sheet, params), callback);
@@ -449,6 +455,11 @@ function doPost(e) {
     // ---- Pedidos do Trello (mover, checklist, PDF de etiquetas) ----
     if (payload.action && String(payload.action).indexOf('pedido') === 0) {
       return rememberResult_(payload.opId, handlePedidoAction_(sheet, payload));
+    }
+
+    // ---- Etiquetas: cadastro e bipagem ----
+    if (payload.action && String(payload.action).indexOf('etq') === 0) {
+      return rememberResult_(payload.opId, handleEtqAction_(sheet, payload));
     }
 
     // ---- Ações de conta (login, senha, usuários) ----
@@ -674,7 +685,9 @@ function handlePedidosGet_(sheet, params) {
   if (r.error) return r.error;
   try {
     if (params.fresh === '1') limparCachePedidos_();
-    return lerPedidos_();
+    const out = lerPedidos_();
+    try { out.etq = etqResumoPorCartao_(); } catch (e) { out.etq = {}; }
+    return out;
   } catch (err) {
     return { status: 'error', message: String(err.message || err) };
   }
@@ -918,4 +931,210 @@ function testarModelo() {
   trello_('delete', '/cards/' + card.id);
   const itens = (full.checklists || []).map(cl => cl.name + ': ' + cl.checkItems.map(i => i.name).join(', ')).join(' | ');
   Logger.log('Modelo OK (' + ms + ' ms). Cópia arquivada? ' + full.closed + '. Checklist → ' + itens);
+}
+
+// ============================================================================
+// ETIQUETAS E RASTREIO (bipagem pelo celular)
+// Cada etiqueta grande = 1 feixe. O dashboard cadastra as etiquetas ao imprimir
+// (lidas do PDF) e põe um QR de rastreio "GA|pedido|seq|os". O celular bipa:
+//   produção     → baixa do feixe (quem, máquina, hora)
+//   carregamento → feixe subiu no caminhão (quem, carga, hora)
+// Tudo fica na aba "Etiquetas" da planilha, uma linha por etiqueta.
+// ============================================================================
+const ETQ_SHEET_NAME = 'Etiquetas';
+const ETQ_HEADERS = ['chave', 'pedido', 'seq', 'os', 'bitola', 'peso', 'qtde', 'descricao', 'cardId', 'cartao',
+  'impressoEm', 'impressoPor', 'produzidoEm', 'produzidoPor', 'maquina', 'carregadoEm', 'carregadoPor', 'carga'];
+const ETQ_COL = ETQ_HEADERS.reduce((o, h, i) => { o[h] = i; return o; }, {});
+const ETQ_MAX_REGISTRO = 2000;   // etiquetas por cadastro
+const ETQ_MAX_BIPES = 300;       // bipagens por envio
+const ITEM_CORTADO = 'Cortado e dobrado';
+const ITEM_CARREGADO = 'Carregado';
+
+function canScan_(s) {
+  return !!s && !s.user.mustChange && ['admin', 'pcp', 'operador'].indexOf(s.user.role) >= 0;
+}
+
+function etqSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(ETQ_SHEET_NAME);
+  if (!sh) {
+    sh = ss.insertSheet(ETQ_SHEET_NAME);
+    sh.getRange(1, 1, 1, ETQ_HEADERS.length).setValues([ETQ_HEADERS]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange('A:C').setNumberFormat('@');   // pedido e seq como texto
+  }
+  return sh;
+}
+
+function etqKey_(ped, seq) {
+  return String(ped || '').replace(/\D/g, '') + '|' + String(seq || '').replace(/\D/g, '');
+}
+
+function etqRows_(sh) {
+  const n = sh.getLastRow() - 1;
+  return n > 0 ? sh.getRange(2, 1, n, ETQ_HEADERS.length).getValues() : [];
+}
+
+function etqMs_(v) {
+  return v instanceof Date ? v.getTime() : (v ? Number(new Date(v)) || null : null);
+}
+
+function etqPublic_(r) {
+  return {
+    ped: String(r[ETQ_COL.pedido]), seq: String(r[ETQ_COL.seq]), os: String(r[ETQ_COL.os]),
+    bitola: String(r[ETQ_COL.bitola]), peso: Number(r[ETQ_COL.peso]) || 0, qtde: String(r[ETQ_COL.qtde]),
+    desc: String(r[ETQ_COL.descricao]),
+    prodEm: etqMs_(r[ETQ_COL.produzidoEm]), prodPor: String(r[ETQ_COL.produzidoPor] || ''), maquina: String(r[ETQ_COL.maquina] || ''),
+    cargaEm: etqMs_(r[ETQ_COL.carregadoEm]), cargaPor: String(r[ETQ_COL.carregadoPor] || ''), carga: String(r[ETQ_COL.carga] || '')
+  };
+}
+
+// Resumo por pedido: { ped: { cardId, cartao, total, prod, carga, peso, pesoProd, pesoCarga, ultimo } }
+function etqResumo_(rows) {
+  const out = {};
+  rows.forEach(r => {
+    const ped = String(r[ETQ_COL.pedido]);
+    const o = out[ped] || (out[ped] = { ped: ped, cardId: String(r[ETQ_COL.cardId] || ''), cartao: String(r[ETQ_COL.cartao] || ''),
+      total: 0, prod: 0, carga: 0, peso: 0, pesoProd: 0, pesoCarga: 0, ultimo: 0 });
+    const peso = Number(r[ETQ_COL.peso]) || 0;
+    o.total++; o.peso += peso;
+    if (r[ETQ_COL.produzidoEm]) { o.prod++; o.pesoProd += peso; }
+    if (r[ETQ_COL.carregadoEm]) { o.carga++; o.pesoCarga += peso; }
+    o.ultimo = Math.max(o.ultimo, etqMs_(r[ETQ_COL.impressoEm]) || 0, etqMs_(r[ETQ_COL.produzidoEm]) || 0, etqMs_(r[ETQ_COL.carregadoEm]) || 0);
+  });
+  return out;
+}
+
+// Resumo por cartão do Trello (vai junto com a lista de pedidos do dashboard).
+function etqResumoPorCartao_() {
+  const out = {};
+  const res = etqResumo_(etqRows_(etqSheet_()));
+  Object.keys(res).forEach(ped => { const o = res[ped]; if (o.cardId) out[o.cardId] = o; });
+  return out;
+}
+
+// GET ?action=etqPedido&ped=... → etiquetas de um pedido com a situação de cada uma.
+// GET ?action=etqPedidos       → pedidos com etiquetas cadastradas (para escolher no celular).
+function handleEtqGet_(sheet, params) {
+  const s = getSession_(sheet, params.token);
+  if (!s) return { status: 'error', code: 'auth', message: 'Entre com seu usuário.' };
+  if (s.user.mustChange) return { status: 'error', code: 'mustChange', message: 'Crie sua senha definitiva primeiro.' };
+  const rows = etqRows_(etqSheet_());
+  if (params.action === 'etqPedidos') {
+    const limite = Date.now() - 3 * 86400000;
+    const resumo = etqResumo_(rows);
+    const lista = Object.keys(resumo).map(k => resumo[k]);
+    return { status: 'ok', pedidos: lista.filter(p => p.carga < p.total || p.ultimo >= limite).sort((a, b) => b.ultimo - a.ultimo) };
+  }
+  const ped = String(params.ped || '').replace(/\D/g, '');
+  if (!ped) return { status: 'error', message: 'Informe o pedido.' };
+  const labels = rows.filter(r => String(r[ETQ_COL.pedido]) === ped).map(etqPublic_)
+    .sort((a, b) => Number(a.os) - Number(b.os) || Number(a.seq) - Number(b.seq));
+  return { status: 'ok', ped: ped, labels: labels, cardId: labels.length ? String(rows.find(r => String(r[ETQ_COL.pedido]) === ped)[ETQ_COL.cardId]) : '' };
+}
+
+function handleEtqAction_(sheet, p) {
+  const s = getSession_(sheet, p.token);
+  if (!s) return { status: 'error', code: 'auth', message: 'Entre com seu usuário.' };
+  if (!canScan_(s)) return { status: 'error', code: 'forbidden', message: 'Seu perfil não pode bipar etiquetas.' };
+  const who = s.user.name;
+  if (p.action === 'etqRegistrar') return etqRegistrar_(p, who);
+  if (p.action === 'etqBipar') return etqBipar_(p, who);
+  return { status: 'error', message: 'Ação desconhecida.' };
+}
+
+// Cadastra (ou atualiza) as etiquetas de um PDF. Não apaga baixas já feitas.
+function etqRegistrar_(p, who) {
+  const labels = Array.isArray(p.labels) ? p.labels.slice(0, ETQ_MAX_REGISTRO) : [];
+  if (!labels.length) return { status: 'error', message: 'Nenhuma etiqueta encontrada no PDF.' };
+  const cardId = isTrelloId_(p.cardId) ? p.cardId : '';
+  const cartao = String(p.cardName || '').slice(0, 120);
+  const sh = etqSheet_();
+  const rows = etqRows_(sh);
+  const index = {};
+  rows.forEach((r, i) => { index[String(r[ETQ_COL.chave])] = i; });
+  const agora = new Date();
+  const novas = [];
+  let atualizadas = 0;
+  labels.forEach(l => {
+    const key = etqKey_(l.ped, l.seq);
+    if (key.length < 3 || key[0] === '|' || key.slice(-1) === '|') return;
+    const vals = [key, String(l.ped).replace(/\D/g, ''), String(l.seq).replace(/\D/g, ''), String(l.os || '').slice(0, 10),
+      String(l.bitola || '').slice(0, 12), Number(l.peso) || 0, String(l.qtde || '').slice(0, 12), String(l.desc || '').slice(0, 120),
+      cardId, cartao, agora, who];
+    if (key in index) {
+      const r = rows[index[key]];
+      for (let c = 0; c < vals.length; c++) r[c] = vals[c];
+      atualizadas++;
+    } else {
+      index[key] = -1;
+      novas.push(vals.concat(['', '', '', '', '', '']));
+    }
+  });
+  if (atualizadas) sh.getRange(2, 1, rows.length, ETQ_HEADERS.length).setValues(rows);
+  if (novas.length) sh.getRange(sh.getLastRow() + 1, 1, novas.length, ETQ_HEADERS.length).setValues(novas);
+  return { status: 'ok', novas: novas.length, atualizadas: atualizadas };
+}
+
+// Aplica um lote de bipagens. Cada bipagem: { id, ped, seq, modo: 'prod'|'carga', maquina, carga, em }
+function etqBipar_(p, who) {
+  const bipes = Array.isArray(p.bipes) ? p.bipes.slice(0, ETQ_MAX_BIPES) : [];
+  const sh = etqSheet_();
+  const rows = etqRows_(sh);
+  const index = {};
+  rows.forEach((r, i) => { index[String(r[ETQ_COL.chave])] = i; });
+  const antes = etqResumo_(rows);
+  const results = [];
+  let mudou = false;
+  bipes.forEach(b => {
+    const i = index[etqKey_(b.ped, b.seq)];
+    if (i === undefined) { results.push({ id: b.id, status: 'desconhecida' }); return; }
+    const r = rows[i];
+    const em = new Date(Number(b.em) > 0 && Number(b.em) <= Date.now() + 60000 ? Number(b.em) : Date.now());
+    if (b.modo === 'carga') {
+      if (r[ETQ_COL.carregadoEm]) {
+        results.push({ id: b.id, status: 'duplicada', em: etqMs_(r[ETQ_COL.carregadoEm]), por: String(r[ETQ_COL.carregadoPor]) });
+        return;
+      }
+      r[ETQ_COL.carregadoEm] = em; r[ETQ_COL.carregadoPor] = who; r[ETQ_COL.carga] = String(b.carga || '').slice(0, 30);
+      if (!r[ETQ_COL.produzidoEm]) { r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who + ' (no carregamento)'; }
+    } else {
+      if (r[ETQ_COL.produzidoEm]) {
+        results.push({ id: b.id, status: 'duplicada', em: etqMs_(r[ETQ_COL.produzidoEm]), por: String(r[ETQ_COL.produzidoPor]), maquina: String(r[ETQ_COL.maquina]) });
+        return;
+      }
+      r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who; r[ETQ_COL.maquina] = String(b.maquina || '').slice(0, 20);
+    }
+    mudou = true;
+    results.push({ id: b.id, status: 'ok' });
+  });
+  if (mudou) sh.getRange(2, 1, rows.length, ETQ_HEADERS.length).setValues(rows);
+
+  // Pedido que acabou de fechar produção ou carregamento → marca o checklist no Trello.
+  const depois = etqResumo_(rows);
+  const marcar = [];
+  Object.keys(depois).forEach(ped => {
+    const a = antes[ped], d = depois[ped];
+    if (!d.cardId || !a) return;
+    if (d.prod === d.total && a.prod < a.total) marcar.push([d.cardId, ITEM_CORTADO]);
+    if (d.carga === d.total && a.carga < a.total) marcar.push([d.cardId, ITEM_CARREGADO]);
+  });
+  if (marcar.length) {
+    try {
+      marcar.forEach(([cardId, item]) => {
+        const card = cartaoDoQuadro_(cardId);
+        const reqs = [];
+        (card.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => {
+          if (it.name === item && it.state !== 'complete') reqs.push(trelloReq_('put', '/cards/' + cardId + '/checkItem/' + it.id, { state: 'complete' }));
+        }));
+        reqs.push(reqComentario_(cardId, '"' + item + '" concluído pela bipagem das etiquetas (última por ' + who + ', Dashboard Grande Aço).'));
+        trelloAll_(reqs);
+      });
+      limparCachePedidos_();
+    } catch (e) { /* a bipagem vale mesmo se o Trello falhar */ }
+  }
+
+  const peds = {};
+  bipes.forEach(b => { const k = String(b.ped || '').replace(/\D/g, ''); if (depois[k]) peds[k] = depois[k]; });
+  return { status: 'ok', results: results, resumo: peds };
 }
