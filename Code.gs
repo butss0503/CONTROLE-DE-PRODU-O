@@ -647,6 +647,7 @@ function lerPedidos_() {
   // Concluídos e cancelados vêm mais enxutos (são centenas): sem descrição e sem checklist.
   const finais = {};
   lists.forEach(l => { if (etapaFinal_(l.name)) finais[l.id] = true; });
+  try { garantirChecklists_(cards, lists, finais); } catch (e) { /* tenta de novo na próxima leitura */ }
 
   const out = {
     status: 'ok',
@@ -682,6 +683,57 @@ function lerPedidos_() {
     if (z.length < 95000) cache.put('pedidos_' + cfg.board, z, PEDIDOS_CACHE_SECONDS);
   } catch (e) {}
   return out;
+}
+
+// Pedido em andamento sem o checklist "Produção" (ex.: criado direto no Trello) ganha
+// o checklist copiado do cartão modelo, já com os itens das etapas anteriores marcados.
+// No máximo CHECKLIST_AUTO_MAX por leitura, para a tela não demorar; o resto vem na próxima.
+const CHECKLIST_AUTO_MAX = 5;
+function garantirChecklists_(cards, lists, finais) {
+  const etapa = {};
+  lists.forEach(l => { etapa[l.id] = l.name; });
+  const faltam = cards.filter(c => etapa[c.idList] && !finais[c.idList] && isPedidoName_(c.name) &&
+    !(c.checklists || []).some(cl => semAcento_(cl.name) === 'PRODUCAO'));
+  if (!faltam.length) return;
+
+  // Trava curta: dois PCs lendo ao mesmo tempo não criam checklist em dobro.
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(3000)) return;
+  try {
+    const cache = CacheService.getScriptCache();
+    const fila = faltam.filter(c => !cache.get('ckl_' + c.id)).slice(0, CHECKLIST_AUTO_MAX);
+    if (!fila.length) return;
+    fila.forEach(c => cache.put('ckl_' + c.id, '1', 600));
+    criarChecklists_(fila, etapa, cache);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function criarChecklists_(faltam, etapa, cache) {
+  // Checklist do cartão modelo (guardado 6 h no cache).
+  let fonte = cache.get('modelo_checklist');
+  if (!fonte) {
+    const modelo = PropertiesService.getScriptProperties().getProperty('TRELLO_MODELO_ID') || TRELLO_MODELO_DEFAULT;
+    const cls = trello_('get', '/cards/' + modelo + '/checklists', { fields: 'name' });
+    const cl = (cls || []).filter(x => semAcento_(x.name) === 'PRODUCAO')[0];
+    if (!cl) return;
+    fonte = cl.id;
+    cache.put('modelo_checklist', fonte, 21600);
+  }
+
+  // 1 chamada por pedido (em paralelo) copia o checklist inteiro.
+  const novos = trelloAll_(faltam.map(c => trelloReq_('post', '/checklists', { idCard: c.id, idChecklistSource: fonte, name: 'Produção' })));
+  const marcar = [];
+  faltam.forEach((c, i) => {
+    const cl = novos[i];
+    const feitos = itensFeitosPorEtapa_(etapa[c.idList]);
+    (cl.checkItems || []).forEach(it => {
+      if (feitos.indexOf(it.name) >= 0) { it.state = 'complete'; marcar.push(trelloReq_('put', '/cards/' + c.id + '/checkItem/' + it.id, { state: 'complete' })); }
+    });
+    c.checklists = (c.checklists || []).concat([cl]);
+  });
+  if (marcar.length) trelloAll_(marcar);
 }
 
 function limparCachePedidos_() {
@@ -1085,23 +1137,43 @@ function aplicarMigracaoQuadroLucas() {
     log.push('✓ ' + p.titulos.length + ' títulos de etapa marcados com 📌 (sem checklist)');
   }
 
-  // 3) checklist nos pedidos em andamento (devagar, para respeitar o limite do Trello)
-  let feitos = 0;
-  p.cartoes.forEach(c => {
-    const cl = trello_('post', '/checklists', { idCard: c.id, name: 'Produção' });
-    trelloAll_(CHECKLIST_PRODUCAO.map((item, i) => trelloReq_('post', '/checklists/' + cl.id + '/checkItems',
-      { name: item, pos: (i + 1) * 1024, checked: c.feitos.indexOf(item) >= 0 ? 'true' : 'false' })));
-    feitos++;
-    Utilities.sleep(700);
-  });
-  if (feitos) log.push('✓ checklist Produção em ' + feitos + ' pedidos');
-
-  // 4) dashboard passa a ler o quadro do Lucas
+  // 3) dashboard passa a ler o quadro do Lucas (antes dos checklists: se algo falhar
+  //    depois, o dashboard já está no quadro certo e é só rodar de novo).
   limparCachePedidos_();
   props.setProperty('TRELLO_BOARD_ID', p.alvo.id);
   limparCachePedidos_();
   log.push('✓ dashboard agora usa o quadro "' + p.alvo.name + '". Para voltar para a cópia, apague a propriedade TRELLO_BOARD_ID.');
   Logger.log(log.join('\n'));
+
+  // 4) checklist nos pedidos em andamento: um item por vez, com pausa e nova tentativa
+  //    quando o Trello pede para esperar (limite de chamadas).
+  const comEspera = fn => {
+    for (let t = 0; ; t++) {
+      try { return fn(); } catch (e) {
+        if (t >= 4 || !/ 429| 5\d\d/.test(e.message)) throw e;
+        Utilities.sleep(3000 * (t + 1));
+      }
+    }
+  };
+  let feitos = 0;
+  const erros = [];
+  p.cartoes.forEach(c => {
+    try {
+      const cl = comEspera(() => trello_('post', '/checklists', { idCard: c.id, name: 'Produção' }));
+      CHECKLIST_PRODUCAO.forEach((item, i) => {
+        comEspera(() => trello_('post', '/checklists/' + cl.id + '/checkItems',
+          { name: item, pos: (i + 1) * 1024, checked: c.feitos.indexOf(item) >= 0 ? 'true' : 'false' }));
+        Utilities.sleep(250);
+      });
+      feitos++;
+    } catch (e) {
+      erros.push(c.name + ': ' + e.message);
+    }
+    Utilities.sleep(500);
+  });
+  limparCachePedidos_();
+  Logger.log('✓ checklist Produção em ' + feitos + ' de ' + p.cartoes.length + ' pedidos' +
+    (erros.length ? '\n✗ falharam (rode de novo para tentar só estes):\n  ' + erros.join('\n  ') : ''));
 }
 
 // Rode no editor para conferir o cartão modelo: cria uma cópia de teste, mostra o
