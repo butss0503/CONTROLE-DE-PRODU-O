@@ -166,17 +166,104 @@ function etqNegritoConteudo(txt) {
     });
 }
 
+// Amplia o desenho da peça na etiqueta grande: a imagem do desenho e as medidas
+// (a 0,50 · b 9,15…) crescem juntas até ocupar o espaço livre entre o "Desc. Item"
+// e o 1º destacável. O QR da máquina da etiqueta grande sai daqui (já não era usado).
+// Trabalha nos blocos q…Q do nível de cima do conteúdo; se algo fugir do padrão, não mexe.
+const ETQ_DESENHO_MAX = 2.6;   // zoom máximo do desenho
+
+function etqAmpliarDesenho(txt) {
+  const eol = txt.includes('\r\n') ? '\r\n' : '\n';
+  const linhas = txt.split(/\r?\n/);
+  const blocos = [];
+  let prof = 0, ini = -1;
+  for (let i = 0; i < linhas.length; i++) {
+    const t = linhas[i].trim();
+    if (t === 'q') { if (prof === 0) ini = i; prof++; }
+    else if (t === 'Q') { prof--; if (prof === 0 && ini >= 0) { blocos.push({ ini, fim: i }); ini = -1; } if (prof < 0) return { txt, ampliou: false }; }
+  }
+  if (prof !== 0 || !blocos.length) return { txt, ampliou: false };
+
+  const num = s => parseFloat(s);
+  blocos.forEach(b => {
+    const corpo = linhas.slice(b.ini, b.fim + 1).join('\n');
+    const xs = [], ys = [];
+    const ponto = (x, y) => { xs.push(x); ys.push(y); };
+    let m;
+    const img = corpo.match(/(-?[\d.]+)\s+0(?:\.0+)?\s+0(?:\.0+)?\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+cm\s+\/[^\s]+\s+Do\b/);
+    if (img) {
+      const a = num(img[1]), d = num(img[2]), x = num(img[3]), y = num(img[4]);
+      ponto(x, y); ponto(x + a, y + d);
+      b.img = { w: Math.abs(a), h: Math.abs(d) };
+    } else if (/\bBT\b/.test(corpo)) {
+      const tm = corpo.match(/(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+Tm\b/);
+      const tf = corpo.match(/([\d.]+)\s+Tf\b/);
+      if (!tm) { b.ruim = true; return; }
+      const tam = tf ? num(tf[1]) : 10;
+      const glifos = (corpo.match(/<([0-9A-Fa-f]{4})/g) || []).length || (corpo.match(/\(([^)]*)\)/g) || []).join('').length;
+      const x = num(tm[5]), y = num(tm[6]);
+      ponto(x, y - tam); ponto(x + glifos * tam * 0.6, y + tam * 0.25);
+      b.texto = true;
+    } else {
+      const re = /(-?[\d.]+)\s+(-?[\d.]+)\s+(m|l)\b/g;
+      while ((m = re.exec(corpo))) ponto(num(m[1]), num(m[2]));
+      const r = /(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+re\b/g;
+      while ((m = r.exec(corpo))) { ponto(num(m[1]), num(m[2])); ponto(num(m[1]) + num(m[3]), num(m[2]) + num(m[4])); }
+      if (/\bS\b/.test(corpo) && !/\bf\*?\b|\bW/.test(corpo) && xs.length === 2) b.linha = true;
+    }
+    if (!xs.length) { b.vazio = true; return; }
+    b.x0 = Math.min(...xs); b.x1 = Math.max(...xs); b.y0 = Math.min(...ys); b.y1 = Math.max(...ys);
+  });
+
+  // Desenho = a maior imagem não quadrada.
+  const desenho = blocos.filter(b => b.img && Math.abs(b.img.w - b.img.h) > 8 && b.img.w > 40)
+    .sort((a, b) => b.img.w * b.img.h - a.img.w * a.img.h)[0];
+  if (!desenho) return { txt, ampliou: false };
+  const cy = (desenho.y0 + desenho.y1) / 2;
+
+  // Moldura: linhas horizontais de ponta a ponta acima e abaixo do desenho.
+  const horiz = blocos.filter(b => b.linha && b.y1 - b.y0 < 0.5);
+  const larg = Math.max(...horiz.map(b => b.x1 - b.x0), 0);
+  const cheias = horiz.filter(b => b.x1 - b.x0 > larg * 0.9);
+  const acima = cheias.filter(b => b.y0 < cy).map(b => b.y0);
+  const abaixo = cheias.filter(b => b.y0 > cy).map(b => b.y0);
+  if (!acima.length || !abaixo.length) return { txt, ampliou: false };
+  const topo = Math.max(...acima), base = Math.min(...abaixo);
+  const esq = Math.min(...cheias.map(b => b.x0)), dir = Math.max(...cheias.map(b => b.x1));
+
+  // "Desc. Item" e o fundo dele ficam no alto da área; o resto da área é do desenho.
+  const dentro = b => !b.vazio && !b.ruim && b.x0 >= esq - 1 && b.x1 <= dir + 1 && b.y0 >= topo - 1 && b.y1 <= base + 1 && !b.linha;
+  const cabeca = blocos.filter(b => dentro(b) && b.y0 < topo + 26);
+  const livreTopo = Math.max(topo, ...cabeca.map(b => b.y1)) + 6;
+  const qrs = blocos.filter(b => dentro(b) && b.img && Math.abs(b.img.w - b.img.h) <= 8 && b !== desenho);
+  const grupo = blocos.filter(b => dentro(b) && b.y0 >= topo + 26 && !qrs.includes(b));
+  if (!grupo.includes(desenho)) return { txt, ampliou: false };
+
+  const gx0 = Math.min(...grupo.map(b => b.x0)), gx1 = Math.max(...grupo.map(b => b.x1));
+  const gy0 = Math.min(...grupo.map(b => b.y0)), gy1 = Math.max(...grupo.map(b => b.y1));
+  const ax0 = esq + 8, ax1 = dir - 8, ay0 = livreTopo, ay1 = base - 6;
+  const s = Math.min((ax1 - ax0) / (gx1 - gx0), (ay1 - ay0) / (gy1 - gy0), ETQ_DESENHO_MAX);
+  if (!(s > 1.1)) return { txt, ampliou: false };
+  const tx = (ax0 + ax1) / 2 - s * (gx0 + gx1) / 2;
+  const ty = (ay0 + ay1) / 2 - s * (gy0 + gy1) / 2;
+  const cm = `${s.toFixed(4)} 0 0 ${s.toFixed(4)} ${tx.toFixed(3)} ${ty.toFixed(3)} cm`;
+
+  grupo.forEach(b => { linhas[b.ini] = linhas[b.ini] + eol + cm; });
+  qrs.forEach(b => { for (let i = b.ini; i <= b.fim; i++) linhas[i] = linhas[i].replace(/\/[^\s]+\s+Do\b/, ''); });
+  return { txt: linhas.join(eol), ampliou: true, zoom: s };
+}
+
 function etqNegritoPagina(pdf, page) {
   const { PDFName, PDFArray, decodePDFRawStream } = window.PDFLib;
   const c = page.node.get(PDFName.of('Contents'));
   if (!c) return;
   const refs = c instanceof PDFArray ? c.asArray() : [c];
-  const novos = refs.map(ref => {
-    const s = pdf.context.lookup(ref);
-    const txt = etqBytesParaTexto(decodePDFRawStream(s).decode());
-    return pdf.context.register(pdf.context.flateStream(etqTextoParaBytes(etqNegritoConteudo(txt))));
-  });
-  page.node.set(PDFName.of('Contents'), novos.length === 1 ? novos[0] : pdf.context.obj(novos));
+  // Junta os pedaços (o desenho e as medidas podem cair em pedaços diferentes).
+  let txt = refs.map(ref => etqBytesParaTexto(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('\n');
+  let ampliou = false;
+  try { const r = etqAmpliarDesenho(txt); txt = r.txt; ampliou = r.ampliou; } catch (e) { console.warn('Desenho não ampliado', e); }
+  page.node.set(PDFName.of('Contents'), pdf.context.register(pdf.context.flateStream(etqTextoParaBytes(etqNegritoConteudo(txt)))));
+  return ampliou;
 }
 
 // Lê as etiquetas e devolve { bytes: PDF com QR de rastreio, labels, semDados, semQr }.
@@ -191,7 +278,8 @@ async function etqPrepararPdf(bytes) {
   let semDados = 0, qrsTrocados = 0, semQr = 0;
 
   for (let i = 0; i < src.numPages; i++) {
-    try { etqNegritoPagina(pdf, pages[i]); } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
+    let ampliou = false;
+    try { ampliou = etqNegritoPagina(pdf, pages[i]); } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
     const page = await src.getPage(i + 1);
     const tc = await page.getTextContent();
     const l = etqParsePage(tc.items);
@@ -207,7 +295,7 @@ async function etqPrepararPdf(bytes) {
     let naPagina = 0;
     slots.forEach(s => {
       if (s.y + s.side / 2 < l.stubY + 25) { etqDesenharQr(out, d, n, s.x, s.y, s.side, white, black); naPagina++; }
-      else out.drawRectangle({ x: s.x, y: s.y, width: s.side, height: s.side, color: white });
+      else if (!ampliou) out.drawRectangle({ x: s.x, y: s.y, width: s.side, height: s.side, color: white });   // ampliado: o QR já saiu
     });
     qrsTrocados += naPagina;
     if (!naPagina) semQr++;
