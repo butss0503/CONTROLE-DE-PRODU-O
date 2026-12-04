@@ -20,7 +20,20 @@ const ENVIO_MS = 1500;          // intervalo entre envios da fila
 const LOTE_MAX = 200;
 
 let sessao = lerJSON(SESSION_KEY, null);
-let prefs = Object.assign({ modo: 'prod', maquina: '', carga: '', pedido: '' }, lerJSON(PREFS_KEY, {}));
+let prefs = Object.assign({ modo: 'prod', maquina: 'auto', carga: '', pedido: '' }, lerJSON(PREFS_KEY, {}));
+if (!prefs.maqAuto) { prefs.maquina = 'auto'; prefs.maqAuto = 1; }   // a máquina agora vem da bitola
+
+// Máquina pela bitola (igual a maquinaDaBitola_ no Code.gs):
+// até 5 mm ES02 · 6,3 e 8 EB10 · 10 e 12,5 EB12 · 16 20B · 20, 25 e 32 PT 32.
+function maquinaDaBitola(bitola) {
+  const n = parseFloat(String(bitola || '').replace(',', '.'));
+  if (!(n > 0)) return '';
+  if (n <= 5.5) return 'ES02';
+  if (n <= 9) return 'EB10';
+  if (n <= 13) return 'EB12';
+  if (n <= 18) return '20B';
+  return 'PT 32';
+}
 let fila = lerJSON(FILA_KEY, []);
 let recentes = lerJSON(RECENTES_KEY, []);
 const pedidos = {};             // ped → { labels: Map(seq → etiqueta), carregando: Promise }
@@ -220,7 +233,7 @@ function marcarLocal(p, b) {
   const l = p.labels && p.labels.get(b.seq);
   if (!l) return;
   if (b.modo === 'carga') { l.cargaEm = l.cargaEm || b.em; l.cargaPor = l.cargaPor || sessao.user.name; if (!l.prodEm) l.prodEm = b.em; }
-  else { l.prodEm = l.prodEm || b.em; l.prodPor = l.prodPor || sessao.user.name; l.maquina = l.maquina || b.maquina; }
+  else { l.prodEm = l.prodEm || b.em; l.prodPor = l.prodPor || sessao.user.name; l.maquina = l.maquina || (b.maquina !== 'auto' ? b.maquina : maquinaDaBitola(l.bitola)); }
 }
 
 async function aoLerQr(texto) {
@@ -244,7 +257,6 @@ function biparManual() {
 
 async function bipar(q) {
   const modo = prefs.modo;
-  if (modo === 'prod' && !prefs.maquina) return sinal('warn', 'Escolha a máquina', 'Selecione a máquina antes de bipar.');
 
   if (modo === 'carga') {
     if (!prefs.pedido) escolherPedido(q.ped);
@@ -267,11 +279,16 @@ async function bipar(q) {
     if (feito) {
       const quem = modo === 'carga' ? l.cargaPor : [l.prodPor, l.maquina].filter(Boolean).join(' · ');
       return sinal('warn', modo === 'carga' ? 'Já carregada' : 'Já baixada',
-        `OS ${esc(l.os)} · Seq ${esc(l.seq)} — às ${hora(feito)}${quem ? ' por ' + esc(quem) : ''}.`);
+        `OS ${esc(l.os)} · Seq ${esc(l.seq)} — às ${hora(feito)}${quem ? ' por ' + esc(quem) : ''}.` +
+        `<br><button class="btn-ghost btn-desfazer" onclick="desfazerSeq('${esc(q.ped)}', '${esc(q.seq)}', '${modo}')">Bipou errado? Desfazer esta</button>`);
     }
   }
 
-  const b = { id: randomHex(6), ped: q.ped, seq: q.seq, modo, maquina: prefs.maquina, carga: prefs.carga, em: Date.now() };
+  // Máquina: a escolhida à mão vale; no automático vem da bitola da etiqueta
+  // (sem a etiqueta na tela, a nuvem decide pela bitola cadastrada).
+  let maquina = prefs.maquina && prefs.maquina !== 'auto' ? prefs.maquina : (l ? maquinaDaBitola(l.bitola) : 'auto');
+  if (modo === 'prod' && !maquina) return sinal('warn', 'Bitola sem máquina', `A etiqueta diz "${esc(l.bitola || 'sem bitola')}". Escolha a máquina na lista e bipe de novo.`);
+  const b = { id: randomHex(6), ped: q.ped, seq: q.seq, modo, maquina, carga: prefs.carga, em: Date.now() };
   fila.push(b);
   gravar(FILA_KEY, fila);
   if (p) marcarLocal(p, b);
@@ -280,7 +297,7 @@ async function bipar(q) {
   renderCarga();
   if (l) {
     const falta = faltantes(p, modo).length;
-    sinal('ok', modo === 'carga' ? 'Carregada ✓' : 'Baixa feita ✓',
+    sinal('ok', modo === 'carga' ? 'Carregada ✓' : `Baixa feita ✓ · ${maquina}`,
       `OS <strong>${esc(l.os)}</strong> · Seq <strong>${esc(l.seq)}</strong> · ${esc(l.bitola)} · <strong>${kg(l.peso)}</strong>` +
       (falta ? `<br>Faltam <strong>${falta}</strong> neste pedido.` : `<br><strong>Pedido completo: ${modo === 'carga' ? 'todos os feixes carregados' : 'todos os feixes produzidos'}.</strong>`));
   } else {
@@ -388,6 +405,8 @@ function renderCarga() {
   bar.classList.toggle('is-done', total > 0 && !faltam.length);
   bar.firstElementChild.style.width = (total ? (feitos.length / total) * 100 : 0) + '%';
   $('btnFalta').disabled = !total;
+  $('btnZerar').hidden = !feitos.length;
+  $('btnZerar').textContent = modo === 'carga' ? 'Zerar carregamento deste pedido' : 'Zerar produção deste pedido';
 
   const verbo = modo === 'carga' ? 'carregar' : 'produzir';
   $('faltamTitle').textContent = total && !faltam.length ? (modo === 'carga' ? 'Tudo carregado ✓' : 'Tudo produzido ✓') : `Faltam ${verbo} ${faltam.length}`;
@@ -426,13 +445,85 @@ function atualizarRecente(id, estado) {
 }
 
 function renderRecentes() {
-  const tags = { fila: ['tag-wait', 'enviando'], ok: ['tag-ok', 'salvo'], duplicada: ['tag-warn', 'já bipada'], desconhecida: ['tag-bad', 'não cadastrada'] };
+  const tags = { fila: ['tag-wait', 'enviando'], ok: ['tag-ok', 'salvo'], duplicada: ['tag-warn', 'já bipada'], desconhecida: ['tag-bad', 'não cadastrada'], desfeita: ['tag-wait', 'desfeita'] };
   $('recentes').innerHTML = recentes.length ? recentes.slice(0, 15).map(r => {
     const [cls, txt] = tags[r.estado] || tags.fila;
-    return `<li><div><div class="main">${r.modo === 'carga' ? 'Carga' : esc(r.maquina)} · OS ${esc(r.os || '?')} · Seq ${esc(r.seq)}</div>
+    const maq = r.maquina && r.maquina !== 'auto' ? esc(r.maquina) : 'Produção';
+    const podeDesfazer = r.estado === 'ok' || r.estado === 'fila';
+    return `<li><div><div class="main">${r.modo === 'carga' ? 'Carga' : maq} · OS ${esc(r.os || '?')} · Seq ${esc(r.seq)}</div>
       <div class="meta">Ped ${esc(r.ped)} · ${hora(r.em)}${r.peso ? ' · ' + kg(r.peso) : ''}</div></div>
-      <span class="tag ${cls}">${txt}</span></li>`;
+      <div class="rec-acoes"><span class="tag ${cls}">${txt}</span>${podeDesfazer ? `<button class="btn-ghost btn-desfazer" onclick="desfazerRecente('${esc(r.id)}')">Desfazer</button>` : ''}</div></li>`;
   }).join('') : '<li class="empty">Nenhuma ainda.</li>';
+}
+
+// ----------------------------------------------------------------- desfazer / zerar
+// Tira da fila (ainda não enviada) ou pede à nuvem para apagar a bipagem.
+async function desfazerNaNuvem(ped, modo, seqs, todas) {
+  sinal('warn', 'Desfazendo…', 'Aguarde a confirmação da nuvem.');
+  const r = await acao({ action: 'etqDesfazer', token: sessao.token, ped, modo, seqs: seqs || [], todas: !!todas }, 12);
+  if (r.code === 'auth') { mostrarLogin('Sua sessão expirou. Entre de novo.'); return null; }
+  if (r.status !== 'ok') { sinal('bad', 'Não deu para desfazer', esc(r.message || 'Tente de novo.')); return null; }
+  return r;
+}
+
+function tirarDaFila(filtro) {
+  const antes = fila.length;
+  fila = fila.filter(b => !filtro(b));
+  gravar(FILA_KEY, fila);
+  atualizarSync();
+  return antes - fila.length;
+}
+
+async function depoisDeDesfazer(ped, modo, r, daFila) {
+  const p = pedidos[ped];
+  if (p && p.labels) p.labels.forEach(l => {
+    if (!r.todas && !r.seqs.includes(l.seq)) return;
+    if (modo === 'carga') { l.cargaEm = null; l.cargaPor = ''; }
+    else if (!l.cargaEm) { l.prodEm = null; l.prodPor = ''; l.maquina = ''; }
+  });
+  renderCarga();
+  recentes.forEach(x => { if (x.ped === ped && x.modo === modo && (r.todas || r.seqs.includes(x.seq)) && (x.estado === 'ok' || x.estado === 'fila')) x.estado = 'desfeita'; });
+  gravar(RECENTES_KEY, recentes);
+  renderRecentes();
+  if (pedidos[ped]) await carregarPedido(ped, true).catch(() => {});
+  carregarListaPedidos();
+  const n = (r.desfeitas || 0) + daFila;
+  const nome = modo === 'carga' ? 'carregamento' : 'baixa de produção';
+  if (!n && r.bloqueadas) return sinal('bad', 'Não desfeito', `O feixe já foi carregado. Desfaça o carregamento primeiro (modo Carregamento).`);
+  sinal(n ? 'ok' : 'warn', n ? `Desfeito ✓ (${n})` : 'Nada para desfazer',
+    n ? `${n} ${nome}${n > 1 ? 's' : ''} apagada${n > 1 ? 's' : ''} do pedido ${esc(ped)}. Pode bipar de novo.` +
+        (r.bloqueadas ? `<br>${r.bloqueadas} já carregada(s) ficaram — desfaça o carregamento antes.` : '')
+      : 'Essa etiqueta não estava bipada.');
+}
+
+async function desfazerSeq(ped, seq, modo) {
+  const nome = modo === 'carga' ? 'o carregamento' : 'a baixa de produção';
+  if (!confirm(`Desfazer ${nome} da Seq ${seq} (pedido ${ped})?`)) return;
+  if (enviando && fila.some(b => b.ped === ped && b.seq === seq && b.modo === modo)) return sinal('warn', 'Enviando…', 'Espere terminar de enviar e toque em Desfazer de novo.');
+  const daFila = tirarDaFila(b => b.ped === ped && b.seq === seq && b.modo === modo);
+  const r = await desfazerNaNuvem(ped, modo, [seq], false);
+  if (!r && !daFila) return;
+  await depoisDeDesfazer(ped, modo, Object.assign({ desfeitas: 0, bloqueadas: 0 }, r || {}, { seqs: [seq] }), daFila);
+}
+
+function desfazerRecente(id) {
+  const x = recentes.find(r => r.id === id);
+  if (x) desfazerSeq(x.ped, x.seq, x.modo);
+}
+
+// Zera o pedido inteiro no modo atual (bipou o carregamento todo errado, por exemplo).
+async function zerarPedido() {
+  const ped = prefs.pedido, modo = prefs.modo;
+  const p = ped && pedidos[ped];
+  if (!p || !p.labels) return;
+  const feitos = [...p.labels.values()].filter(l => modo === 'carga' ? l.cargaEm : l.prodEm).length;
+  const nome = modo === 'carga' ? 'CARREGAMENTO' : 'PRODUÇÃO';
+  if (!confirm(`Zerar o ${nome} do pedido ${ped}?\n\n${feitos} etiqueta(s) bipada(s) voltam para "falta". Isso vale para todos os celulares.`)) return;
+  if (enviando && fila.some(b => b.ped === ped && b.modo === modo)) return sinal('warn', 'Enviando…', 'Espere terminar de enviar e toque em Zerar de novo.');
+  const daFila = tirarDaFila(b => b.ped === ped && b.modo === modo);
+  const r = await desfazerNaNuvem(ped, modo, [], true);
+  if (!r && !daFila) return;
+  await depoisDeDesfazer(ped, modo, Object.assign({ desfeitas: 0, bloqueadas: 0 }, r || {}, { todas: true, seqs: [] }), daFila);
 }
 
 // ----------------------------------------------------------------- câmera
@@ -510,8 +601,8 @@ document.addEventListener('visibilitychange', () => { if (document.hidden) parar
 $('inpManual').addEventListener('keydown', e => { if (e.key === 'Enter') biparManual(); });
 $('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') entrar(); });
 
-$('selMaquina').innerHTML = '<option value="">Escolha…</option>' + MAQUINAS.map(m => `<option>${esc(m)}</option>`).join('');
-$('selMaquina').value = prefs.maquina;
+$('selMaquina').innerHTML = '<option value="auto">Automática (pela bitola)</option>' + MAQUINAS.map(m => `<option>${esc(m)}</option>`).join('');
+$('selMaquina').value = prefs.maquina || 'auto';
 $('inpCarga').value = prefs.carga;
 
 setInterval(enviarFila, ENVIO_MS);

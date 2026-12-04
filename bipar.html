@@ -94,6 +94,10 @@
     .btn-wide { width: 100%; }
     .btn-falta { margin-top: 12px; }
     .btn:disabled { opacity: 0.4; cursor: default; }
+    .btn-zerar { margin-top: 8px; color: var(--bad); border-color: rgba(248, 113, 113, 0.5); }
+    .btn-desfazer { min-height: 36px; padding: 6px 12px; font-size: 0.78rem; margin-top: 8px; }
+    .rec-acoes { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+    .rec-acoes .btn-desfazer { margin-top: 0; }
     .faltam-seq { font-family: var(--font-num); font-weight: 800; font-size: 1.05rem; }
     .result-sub .faltam-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .result-sub .faltam-chips span { font-family: var(--font-num); font-weight: 800; padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,0.25); }
@@ -167,6 +171,7 @@
         </div>
         <div class="bar" id="cargaBar"><i style="width:0%"></i></div>
         <button class="btn btn-wide btn-falta" id="btnFalta" onclick="conferirFaltam()" disabled>O que falta?</button>
+        <button class="btn-ghost btn-wide btn-zerar" id="btnZerar" onclick="zerarPedido()" hidden>Zerar</button>
       </section>
 
       <div class="cam" id="cam" style="margin-top:12px">
@@ -205,7 +210,7 @@
   </main>
 
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" defer></script>
-  <script src="bipar.js?v=2026-12-02b"></script>
+  <script src="bipar.js?v=2026-12-04-desfazer"></script>
   <script>
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('bipar-sw.js', { scope: 'bipar' }).catch(() => {});
   </script>

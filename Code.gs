@@ -1296,9 +1296,77 @@ function handleEtqAction_(sheet, p) {
   if (!s) return { status: 'error', code: 'auth', message: 'Entre com seu usuário.' };
   if (!canScan_(s)) return { status: 'error', code: 'forbidden', message: 'Seu perfil não pode bipar etiquetas.' };
   const who = s.user.name;
-  if (p.action === 'etqRegistrar') return etqRegistrar_(p, who);
-  if (p.action === 'etqBipar') return etqBipar_(p, who);
-  return { status: 'error', message: 'Ação desconhecida.' };
+  const fn = { etqRegistrar: etqRegistrar_, etqBipar: etqBipar_, etqDesfazer: etqDesfazer_ }[p.action];
+  if (!fn) return { status: 'error', message: 'Ação desconhecida.' };
+  // Um celular por vez na aba Etiquetas (bipar e desfazer ao mesmo tempo perderia linhas).
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { status: 'error', message: 'Planilha ocupada, tente de novo.' };
+  try { return fn(p, who); } finally { lock.releaseLock(); }
+}
+
+// Máquina pela bitola: até 5 mm ES02 · 6,3 e 8 EB10 · 10 e 12,5 EB12 · 16 20B · 20, 25 e 32 PT 32.
+function maquinaDaBitola_(bitola) {
+  const n = parseFloat(String(bitola || '').replace(',', '.'));
+  if (!(n > 0)) return '';
+  if (n <= 5.5) return 'ES02';
+  if (n <= 9) return 'EB10';
+  if (n <= 13) return 'EB12';
+  if (n <= 18) return '20B';
+  return 'PT 32';
+}
+
+// Desfaz bipagens feitas por engano: { ped, modo: 'prod'|'carga', seqs: [...] } ou { ped, modo, todas: true }.
+// Carregamento desfeito também tira a baixa de produção que ele mesmo criou.
+// Produção de feixe já carregado não é desfeita (desfaça o carregamento antes).
+function etqDesfazer_(p, who) {
+  const ped = String(p.ped || '').replace(/\D/g, '');
+  if (!ped) return { status: 'error', message: 'Informe o pedido.' };
+  const modo = p.modo === 'carga' ? 'carga' : 'prod';
+  const seqs = Array.isArray(p.seqs) ? p.seqs.map(s => String(s).replace(/\D/g, '')).filter(Boolean) : [];
+  if (!p.todas && !seqs.length) return { status: 'error', message: 'Informe qual etiqueta desfazer.' };
+  const sh = etqSheet_();
+  const rows = etqRows_(sh);
+  const antes = etqResumo_(rows);
+  let desfeitas = 0, bloqueadas = 0;
+  rows.forEach(r => {
+    if (String(r[ETQ_COL.pedido]) !== ped) return;
+    if (!p.todas && seqs.indexOf(String(r[ETQ_COL.seq])) < 0) return;
+    if (modo === 'carga') {
+      if (!r[ETQ_COL.carregadoEm]) return;
+      r[ETQ_COL.carregadoEm] = ''; r[ETQ_COL.carregadoPor] = ''; r[ETQ_COL.carga] = '';
+      if (/\(no carregamento\)$/.test(String(r[ETQ_COL.produzidoPor]))) {
+        r[ETQ_COL.produzidoEm] = ''; r[ETQ_COL.produzidoPor] = ''; r[ETQ_COL.maquina] = '';
+      }
+    } else {
+      if (!r[ETQ_COL.produzidoEm]) return;
+      if (r[ETQ_COL.carregadoEm]) { bloqueadas++; return; }
+      r[ETQ_COL.produzidoEm] = ''; r[ETQ_COL.produzidoPor] = ''; r[ETQ_COL.maquina] = '';
+    }
+    desfeitas++;
+  });
+  if (desfeitas) sh.getRange(2, 1, rows.length, ETQ_HEADERS.length).setValues(rows);
+
+  // Pedido que estava completo e deixou de estar → desmarca o item no Trello.
+  const depois = etqResumo_(rows);
+  const a = antes[ped], d = depois[ped];
+  if (desfeitas && a && d && d.cardId) {
+    const itens = [];
+    if (a.prod === a.total && d.prod < d.total) itens.push(ITEM_CORTADO);
+    if (a.carga === a.total && d.carga < d.total) itens.push(ITEM_CARREGADO);
+    if (itens.length) {
+      try {
+        const card = cartaoDoQuadro_(d.cardId);
+        const reqs = [];
+        (card.checklists || []).forEach(cl => (cl.checkItems || []).forEach(it => {
+          if (itens.indexOf(it.name) >= 0 && it.state === 'complete') reqs.push(trelloReq_('put', '/cards/' + d.cardId + '/checkItem/' + it.id, { state: 'incomplete' }));
+        }));
+        reqs.push(reqComentario_(d.cardId, '"' + itens.join('" e "') + '" desmarcado' + (itens.length > 1 ? 's' : '') + ': ' + who + ' desfez bipagens das etiquetas (Dashboard Grande Aço).'));
+        trelloAll_(reqs);
+        limparCachePedidos_();
+      } catch (e) { /* vale mesmo se o Trello falhar */ }
+    }
+  }
+  return { status: 'ok', desfeitas: desfeitas, bloqueadas: bloqueadas, resumo: d || null };
 }
 
 // Cadastra (ou atualiza) as etiquetas de um PDF. Não apaga baixas já feitas.
@@ -1371,13 +1439,14 @@ function etqBipar_(p, who) {
         return;
       }
       r[ETQ_COL.carregadoEm] = em; r[ETQ_COL.carregadoPor] = who; r[ETQ_COL.carga] = String(b.carga || '').slice(0, 30);
-      if (!r[ETQ_COL.produzidoEm]) { r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who + ' (no carregamento)'; }
+      if (!r[ETQ_COL.produzidoEm]) { r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who + ' (no carregamento)'; r[ETQ_COL.maquina] = maquinaDaBitola_(r[ETQ_COL.bitola]); }
     } else {
       if (r[ETQ_COL.produzidoEm]) {
         results.push({ id: b.id, status: 'duplicada', em: etqMs_(r[ETQ_COL.produzidoEm]), por: String(r[ETQ_COL.produzidoPor]), maquina: String(r[ETQ_COL.maquina]) });
         return;
       }
-      r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who; r[ETQ_COL.maquina] = String(b.maquina || '').slice(0, 20);
+      const maq = b.maquina && b.maquina !== 'auto' ? String(b.maquina) : maquinaDaBitola_(r[ETQ_COL.bitola]);
+      r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who; r[ETQ_COL.maquina] = maq.slice(0, 20);
     }
     mudou = true;
     results.push({ id: b.id, status: 'ok' });
