@@ -175,6 +175,7 @@ function setModo(modo) {
   renderListaPedidos();
   if (prefs.pedido) escolherPedido(prefs.pedido);
   resultado('', prefs.modo === 'prod' ? 'Bipe o destacável do feixe pronto' : 'Bipe cada feixe que sobe no caminhão',
+    (matchMedia('(pointer: fine)').matches ? 'No PC: é só bipar com o leitor USB, sem clicar em nada. ' : '') +
     'O contador mostra quantos já foram e a lista abaixo mostra quais faltam.');
 }
 
@@ -225,7 +226,8 @@ function escolherPedido(ped) {
 
 // ----------------------------------------------------------------- bipagem
 function lerQr(texto) {
-  const m = String(texto || '').trim().match(/^GA\|(\d+)\|(\d+)\|?(\d*)$/);
+  // Leitor USB em teclado brasileiro (ABNT2) troca o "|" por outro símbolo: aceita qualquer separador.
+  const m = String(texto || '').trim().match(/^GA\D{1,3}(\d+)\D{1,3}(\d+)(?:\D{1,3}(\d*))?\D*$/i);
   return m ? { ped: m[1], seq: m[2], os: m[3] } : null;
 }
 
@@ -599,6 +601,34 @@ window.addEventListener('online', () => { atualizarSync(); enviarFila(); });
 window.addEventListener('offline', atualizarSync);
 document.addEventListener('visibilitychange', () => { if (document.hidden) pararCamera(); });
 $('inpManual').addEventListener('keydown', e => { if (e.key === 'Enter') biparManual(); });
+
+// ----------------------------------------------------------------- leitor QR USB (PC)
+// O leitor "digita" o texto do QR e aperta Enter. Fora dos campos de texto, junta as
+// teclas e bipa no Enter. Segura as teclas para o Enter não apertar um botão
+// em foco (ex.: Zerar) nem trocar a opção de uma lista.
+let usbBuf = '', usbUltima = 0;
+window.addEventListener('keydown', e => {
+  if ($('app').hidden || e.ctrlKey || e.altKey || e.metaKey) return;
+  const t = e.target;
+  if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT')) return;   // campos digitáveis seguem normal
+  const agora = Date.now();
+  if (agora - usbUltima > 300) usbBuf = '';
+  usbUltima = agora;
+  if (e.key === 'Enter') {
+    if (usbBuf.length >= 6) {
+      e.preventDefault(); e.stopPropagation();
+      const texto = usbBuf; usbBuf = '';
+      const q = lerQr(texto);
+      if (q) aoLerQr(`GA|${q.ped}|${q.seq}|${q.os}`);
+      else sinal('bad', 'Não é o QR de rastreio', `O leitor leu "${esc(texto.slice(0, 40))}". Bipe o QR de um destacável.`);
+    }
+    return;
+  }
+  if (e.key.length === 1) {
+    usbBuf += e.key;
+    if (t && (t.tagName === 'SELECT' || t.tagName === 'BUTTON')) e.preventDefault();
+  }
+}, true);
 $('loginPass').addEventListener('keydown', e => { if (e.key === 'Enter') entrar(); });
 
 $('selMaquina').innerHTML = '<option value="auto">Automática (pela bitola)</option>' + MAQUINAS.map(m => `<option>${esc(m)}</option>`).join('');
