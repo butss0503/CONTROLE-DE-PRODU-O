@@ -1329,9 +1329,25 @@ function etqRegistrar_(p, who) {
       novas.push(vals.concat(['', '', '', '', '', '']));
     }
   });
-  if (atualizadas) sh.getRange(2, 1, rows.length, ETQ_HEADERS.length).setValues(rows);
-  if (novas.length) sh.getRange(sh.getLastRow() + 1, 1, novas.length, ETQ_HEADERS.length).setValues(novas);
-  return { status: 'ok', novas: novas.length, atualizadas: atualizadas };
+  // O PDF impresso por último vale: etiquetas deste pedido/cartão que não estão nele
+  // (de um PDF trocado) saem do cadastro. As que já foram bipadas ficam.
+  const doPdf = {}, peds = {};
+  labels.forEach(l => { doPdf[etqKey_(l.ped, l.seq)] = true; peds[String(l.ped).replace(/\D/g, '')] = true; });
+  let removidas = 0, mantidas = 0;
+  const ficam = rows.filter(r => {
+    const mesmo = (cardId && String(r[ETQ_COL.cardId]) === cardId) || peds[String(r[ETQ_COL.pedido])];
+    if (!mesmo || doPdf[String(r[ETQ_COL.chave])]) return true;
+    if (r[ETQ_COL.produzidoEm] || r[ETQ_COL.carregadoEm]) { mantidas++; return true; }
+    removidas++;
+    return false;
+  });
+  const todas = ficam.concat(novas);
+  if (removidas || atualizadas || novas.length) {
+    if (todas.length) sh.getRange(2, 1, todas.length, ETQ_HEADERS.length).setValues(todas);
+    const sobra = rows.length - todas.length;
+    if (sobra > 0) sh.getRange(2 + todas.length, 1, sobra, ETQ_HEADERS.length).clearContent();
+  }
+  return { status: 'ok', novas: novas.length, atualizadas: atualizadas, removidas: removidas, mantidasBipadas: mantidas };
 }
 
 // Aplica um lote de bipagens. Cada bipagem: { id, ped, seq, modo: 'prod'|'carga', maquina, carga, em }
