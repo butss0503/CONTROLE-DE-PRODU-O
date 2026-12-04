@@ -1201,7 +1201,7 @@ function testarModelo() {
 // ============================================================================
 const ETQ_SHEET_NAME = 'Etiquetas';
 const ETQ_HEADERS = ['chave', 'pedido', 'seq', 'os', 'bitola', 'peso', 'qtde', 'descricao', 'cardId', 'cartao',
-  'impressoEm', 'impressoPor', 'produzidoEm', 'produzidoPor', 'maquina', 'carregadoEm', 'carregadoPor', 'carga'];
+  'impressoEm', 'impressoPor', 'produzidoEm', 'produzidoPor', 'maquina', 'carregadoEm', 'carregadoPor', 'carga', 'kgLancado'];
 const ETQ_COL = ETQ_HEADERS.reduce((o, h, i) => { o[h] = i; return o; }, {});
 const ETQ_MAX_REGISTRO = 2000;   // etiquetas por cadastro
 const ETQ_MAX_BIPES = 300;       // bipagens por envio
@@ -1220,6 +1220,8 @@ function etqSheet_() {
     sh.getRange(1, 1, 1, ETQ_HEADERS.length).setValues([ETQ_HEADERS]).setFontWeight('bold');
     sh.setFrozenRows(1);
     sh.getRange('A:C').setNumberFormat('@');   // pedido e seq como texto
+  } else if (sh.getRange(1, ETQ_HEADERS.length).getValue() !== ETQ_HEADERS[ETQ_HEADERS.length - 1]) {
+    sh.getRange(1, 1, 1, ETQ_HEADERS.length).setValues([ETQ_HEADERS]).setFontWeight('bold');   // coluna nova
   }
   return sh;
 }
@@ -1296,12 +1298,139 @@ function handleEtqAction_(sheet, p) {
   if (!s) return { status: 'error', code: 'auth', message: 'Entre com seu usuário.' };
   if (!canScan_(s)) return { status: 'error', code: 'forbidden', message: 'Seu perfil não pode bipar etiquetas.' };
   const who = s.user.name;
-  const fn = { etqRegistrar: etqRegistrar_, etqBipar: etqBipar_, etqDesfazer: etqDesfazer_ }[p.action];
-  if (!fn) return { status: 'error', message: 'Ação desconhecida.' };
-  // Um celular por vez na aba Etiquetas (bipar e desfazer ao mesmo tempo perderia linhas).
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) return { status: 'error', message: 'Planilha ocupada, tente de novo.' };
-  try { return fn(p, who); } finally { lock.releaseLock(); }
+  // (o doPost já segura o lock do script: um celular por vez na aba Etiquetas)
+  if (p.action === 'etqRegistrar') return etqRegistrar_(p, who);
+  if (p.action === 'etqBipar') return etqBipar_(p, who, sheet);
+  if (p.action === 'etqDesfazer') return etqDesfazer_(p, who, sheet);
+  return { status: 'error', message: 'Ação desconhecida.' };
+}
+
+// ---------------------------------------------------------------------------
+// PRODUÇÃO PELA BIPAGEM: o peso de cada etiqueta baixada entra na produção do
+// mês (máquina × bitola), igual a um lançamento "+ Lote Somado" do dashboard.
+// Um registro por dia/máquina/bitola no histórico (as bipagens do dia se somam).
+// A coluna "kgLancado" guarda quanto a etiqueta lançou, para desfazer certo.
+// ---------------------------------------------------------------------------
+const ETQ_MAQ_CATEGORIA = { 'ES02': 'Estribadeira', 'EB10': 'Estribadeira', 'EB12': 'Estribadeira', '20B': 'Estribadeira', 'PT 32': 'Dobradeira Manual' };
+const ETQ_MESES = ['JANEIRO', 'FEVEREIRO', 'MARÇO', 'ABRIL', 'MAIO', 'JUNHO', 'JULHO', 'AGOSTO', 'SETEMBRO', 'OUTUBRO', 'NOVEMBRO', 'DEZEMBRO'];
+const ETQ_BITOLAS = ['4,20 mm', '5,00 mm', '6,30 mm', '8,00 mm', '10,00 mm', '12,50 mm', '16,00 mm', '20,00 mm', '25,00 mm', '32,00 mm'];
+
+function etqBitolaNum_(g) { return parseFloat(String(g || '').replace(',', '.')) || 0; }
+
+function etqAnoVazio_() {
+  return ETQ_MESES.map(name => {
+    const backlog = {}, down = {};
+    ETQ_BITOLAS.forEach(g => { backlog[g] = 0; });
+    Object.keys(ETQ_MAQ_CATEGORIA).forEach(m => { down[m] = 0; });
+    return { name: name, producedKg: 0, goalKg: 0, weeks: [0, 0, 0, 0, 0], backlog: backlog, downtimeHours: down,
+      scrapLogs: [], deletedScrapIds: [],
+      items: ETQ_BITOLAS.map(g => { const m = maquinaDaBitola_(g); return { id: m + '_' + g, machine: m, category: ETQ_MAQ_CATEGORIA[m], gauge: g, kg: 0 }; }) };
+  });
+}
+
+// Igual a reconcileMonthConsistency (app.js): semanas acompanham o total das máquinas.
+function etqReconciliarMes_(m, wIdx) {
+  m.items.sort((a, b) => etqBitolaNum_(a.gauge) - etqBitolaNum_(b.gauge));
+  const soma = arr => +arr.reduce((a, v) => a + Number(v || 0), 0).toFixed(3);
+  const sumItems = soma(m.items.map(i => i.kg));
+  if (m.weeksManual) { m.producedKg = soma(m.weeks); return; }
+  let diff = +(sumItems - soma(m.weeks)).toFixed(3);
+  if (Math.abs(diff) > 0.005) {
+    if (sumItems === 0) m.weeks = [0, 0, 0, 0, 0];
+    else {
+      const prox = +(m.weeks[wIdx] + diff).toFixed(3);
+      if (prox >= 0) m.weeks[wIdx] = prox;
+      else {
+        m.weeks[wIdx] = 0; diff = prox;
+        for (let i = 4; i >= 0 && diff < -0.001; i--) {
+          const take = Math.min(m.weeks[i], -diff);
+          m.weeks[i] = +(m.weeks[i] - take).toFixed(3); diff = +(diff + take).toFixed(3);
+        }
+      }
+    }
+  }
+  m.producedKg = sumItems;
+}
+
+// Igual a applyWeekDelta (app.js), para meses com fechamento semanal manual.
+function etqDeltaSemana_(m, wIdx, delta) {
+  const prox = +(Number(m.weeks[wIdx] || 0) + delta).toFixed(3);
+  if (prox >= 0) { m.weeks[wIdx] = prox; return; }
+  m.weeks[wIdx] = 0;
+  let resto = -prox;
+  for (let i = 4; i >= 0 && resto > 0.0005; i--) {
+    const take = Math.min(m.weeks[i], resto);
+    m.weeks[i] = +(m.weeks[i] - take).toFixed(3); resto = +(resto - take).toFixed(3);
+  }
+}
+
+// movs: [{ em: Date, maquina, bitola, kg }] — kg negativo desfaz.
+function etqLancarProducao_(sheet, movs, who) {
+  movs = movs.filter(x => x.kg && x.maquina && ETQ_MAQ_CATEGORIA[x.maquina] && x.bitola);
+  if (!movs.length) return 0;
+  const db = readDb_(sheet);
+  if (!db || !db.years) return 0;
+  if (!Array.isArray(db.dailyLogs)) db.dailyLogs = [];
+  const tz = Session.getScriptTimeZone();
+  const grupos = {};
+  movs.forEach(x => {
+    const data = Utilities.formatDate(x.em, tz, 'yyyy-MM-dd');
+    const k = data + '|' + x.maquina + '|' + x.bitola;
+    const g = grupos[k] || (grupos[k] = { data: data, maquina: x.maquina, bitola: x.bitola, kg: 0, feixes: 0 });
+    g.kg = +(g.kg + x.kg).toFixed(3);
+    g.feixes += x.kg > 0 ? 1 : -1;
+  });
+  const hora = Utilities.formatDate(new Date(), tz, 'HH:mm');
+  Object.keys(grupos).forEach(k => {
+    const g = grupos[k];
+    if (!g.kg) return;
+    const [yr, mo, dia] = g.data.split('-').map(Number);
+    const mIdx = mo - 1;
+    const wIdx = dia <= 7 ? 0 : dia <= 14 ? 1 : dia <= 21 ? 2 : dia <= 28 ? 3 : 4;
+    if (!db.years[yr]) db.years[yr] = etqAnoVazio_();
+    const m = db.years[yr][mIdx];
+    if (!Array.isArray(m.items)) m.items = [];
+    if (!Array.isArray(m.weeks)) m.weeks = [0, 0, 0, 0, 0];
+    while (m.weeks.length < 5) m.weeks.push(0);
+    if (!m.backlog) m.backlog = {};
+    let item = m.items.find(i => i.machine === g.maquina && i.gauge === g.bitola);
+    if (!item) {
+      item = { id: g.maquina + '_' + g.bitola, machine: g.maquina, category: ETQ_MAQ_CATEGORIA[g.maquina], gauge: g.bitola, kg: 0 };
+      m.items.push(item);
+    }
+    const antes = Number(item.kg || 0);
+    item.kg = Math.max(0, +(antes + g.kg).toFixed(3));
+    const delta = +(item.kg - antes).toFixed(3);
+    // Carteira: produção abate; produção desfeita devolve.
+    const cart = Number(m.backlog[g.bitola] || 0);
+    const novaCart = Math.max(0, +(cart - delta).toFixed(3));
+    m.backlog[g.bitola] = novaCart;
+    const abatido = +(cart - novaCart).toFixed(3);
+    if (m.weeksManual) etqDeltaSemana_(m, wIdx, delta);
+    etqReconciliarMes_(m, wIdx);
+
+    // Histórico: soma no registro de bipagem do mesmo dia/máquina/bitola.
+    const id = 'etq_' + g.data + '_' + g.maquina + '_' + g.bitola;
+    let log = db.dailyLogs.find(l => l.id === id);
+    if (!log) {
+      log = { id: id, date: g.data, time: hora, operator: 'Bipagem de etiquetas', user: '', userName: who, shift: 'Bipagem',
+        year: yr, monthIndex: mIdx, weekIndex: wIdx, monthName: ETQ_MESES[mIdx], machine: g.maquina, category: item.category,
+        gauge: g.bitola, rawMode: 'add', kg: 0, prevKg: antes, prevWeekKg: 0, deductedBacklogKg: 0,
+        downtimeHours: 0, downtimeReason: 'Sem Parada', wasCreatedNow: false, origem: 'etiquetas', feixes: 0 };
+      db.dailyLogs.push(log);
+    }
+    log.kg = +(Number(log.kg || 0) + delta).toFixed(3);
+    log.deductedBacklogKg = +(Number(log.deductedBacklogKg || 0) + abatido).toFixed(3);
+    log.feixes = Math.max(0, Number(log.feixes || 0) + g.feixes);
+    log.time = hora; log.userName = who;
+    log.mode = '+ Bipagem de etiquetas (' + log.feixes + ' feixe' + (log.feixes === 1 ? '' : 's') + ')';
+    if (log.kg <= 0 && log.feixes <= 0) db.dailyLogs = db.dailyLogs.filter(l => l !== log);
+  });
+  // Nova versão na nuvem: os PCs recarregam (e quem estava salvando reaplica por cima).
+  db.updatedAt = Math.max(Date.now(), (Number(db.updatedAt) || 0) + 1);
+  db.saveId = 'etq_' + db.updatedAt;
+  writeDb_(sheet, db);
+  return movs.length;
 }
 
 // Máquina pela bitola: até 5 mm ES02 · 6,3 e 8 EB10 · 10 e 12,5 EB12 · 16 20B · 20, 25 e 32 PT 32.
@@ -1318,7 +1447,7 @@ function maquinaDaBitola_(bitola) {
 // Desfaz bipagens feitas por engano: { ped, modo: 'prod'|'carga', seqs: [...] } ou { ped, modo, todas: true }.
 // Carregamento desfeito também tira a baixa de produção que ele mesmo criou.
 // Produção de feixe já carregado não é desfeita (desfaça o carregamento antes).
-function etqDesfazer_(p, who) {
+function etqDesfazer_(p, who, dbSheet) {
   const ped = String(p.ped || '').replace(/\D/g, '');
   if (!ped) return { status: 'error', message: 'Informe o pedido.' };
   const modo = p.modo === 'carga' ? 'carga' : 'prod';
@@ -1328,23 +1457,31 @@ function etqDesfazer_(p, who) {
   const rows = etqRows_(sh);
   const antes = etqResumo_(rows);
   let desfeitas = 0, bloqueadas = 0;
+  const movs = [];
+  const tirarBaixa = r => {
+    const kg = Number(r[ETQ_COL.kgLancado]) || 0;
+    const maq = String(r[ETQ_COL.maquina] || '');
+    if (kg > 0 && maq) movs.push({ em: new Date(etqMs_(r[ETQ_COL.produzidoEm]) || Date.now()), maquina: maq, bitola: String(r[ETQ_COL.bitola]), kg: -kg });
+    r[ETQ_COL.produzidoEm] = ''; r[ETQ_COL.produzidoPor] = ''; r[ETQ_COL.maquina] = ''; r[ETQ_COL.kgLancado] = '';
+  };
   rows.forEach(r => {
     if (String(r[ETQ_COL.pedido]) !== ped) return;
     if (!p.todas && seqs.indexOf(String(r[ETQ_COL.seq])) < 0) return;
     if (modo === 'carga') {
       if (!r[ETQ_COL.carregadoEm]) return;
       r[ETQ_COL.carregadoEm] = ''; r[ETQ_COL.carregadoPor] = ''; r[ETQ_COL.carga] = '';
-      if (/\(no carregamento\)$/.test(String(r[ETQ_COL.produzidoPor]))) {
-        r[ETQ_COL.produzidoEm] = ''; r[ETQ_COL.produzidoPor] = ''; r[ETQ_COL.maquina] = '';
-      }
+      if (/\(no carregamento\)$/.test(String(r[ETQ_COL.produzidoPor]))) tirarBaixa(r);
     } else {
       if (!r[ETQ_COL.produzidoEm]) return;
       if (r[ETQ_COL.carregadoEm]) { bloqueadas++; return; }
-      r[ETQ_COL.produzidoEm] = ''; r[ETQ_COL.produzidoPor] = ''; r[ETQ_COL.maquina] = '';
+      tirarBaixa(r);
     }
     desfeitas++;
   });
   if (desfeitas) sh.getRange(2, 1, rows.length, ETQ_HEADERS.length).setValues(rows);
+  if (movs.length && dbSheet) {
+    try { etqLancarProducao_(dbSheet, movs, who); } catch (e) { console.error('produção desfeita', e); }
+  }
 
   // Pedido que estava completo e deixou de estar → desmarca o item no Trello.
   const depois = etqResumo_(rows);
@@ -1394,7 +1531,8 @@ function etqRegistrar_(p, who) {
       atualizadas++;
     } else {
       index[key] = -1;
-      novas.push(vals.concat(['', '', '', '', '', '']));
+      while (vals.length < ETQ_HEADERS.length) vals.push('');
+      novas.push(vals);
     }
   });
   // O PDF impresso por último vale: etiquetas deste pedido/cartão que não estão nele
@@ -1419,7 +1557,7 @@ function etqRegistrar_(p, who) {
 }
 
 // Aplica um lote de bipagens. Cada bipagem: { id, ped, seq, modo: 'prod'|'carga', maquina, carga, em }
-function etqBipar_(p, who) {
+function etqBipar_(p, who, dbSheet) {
   const bipes = Array.isArray(p.bipes) ? p.bipes.slice(0, ETQ_MAX_BIPES) : [];
   const sh = etqSheet_();
   const rows = etqRows_(sh);
@@ -1427,7 +1565,16 @@ function etqBipar_(p, who) {
   rows.forEach((r, i) => { index[String(r[ETQ_COL.chave])] = i; });
   const antes = etqResumo_(rows);
   const results = [];
+  const movs = [];   // produção nova → peso no mês
   let mudou = false;
+  const baixar = (r, em, maq) => {
+    r[ETQ_COL.maquina] = String(maq || '').slice(0, 20);
+    const kg = Number(r[ETQ_COL.peso]) || 0;
+    if (kg > 0 && maq && ETQ_MAQ_CATEGORIA[maq]) {
+      movs.push({ em: em, maquina: maq, bitola: String(r[ETQ_COL.bitola]), kg: kg });
+      r[ETQ_COL.kgLancado] = kg;
+    }
+  };
   bipes.forEach(b => {
     const i = index[etqKey_(b.ped, b.seq)];
     if (i === undefined) { results.push({ id: b.id, status: 'desconhecida' }); return; }
@@ -1439,19 +1586,23 @@ function etqBipar_(p, who) {
         return;
       }
       r[ETQ_COL.carregadoEm] = em; r[ETQ_COL.carregadoPor] = who; r[ETQ_COL.carga] = String(b.carga || '').slice(0, 30);
-      if (!r[ETQ_COL.produzidoEm]) { r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who + ' (no carregamento)'; r[ETQ_COL.maquina] = maquinaDaBitola_(r[ETQ_COL.bitola]); }
+      if (!r[ETQ_COL.produzidoEm]) { r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who + ' (no carregamento)'; baixar(r, em, maquinaDaBitola_(r[ETQ_COL.bitola])); }
     } else {
       if (r[ETQ_COL.produzidoEm]) {
         results.push({ id: b.id, status: 'duplicada', em: etqMs_(r[ETQ_COL.produzidoEm]), por: String(r[ETQ_COL.produzidoPor]), maquina: String(r[ETQ_COL.maquina]) });
         return;
       }
       const maq = b.maquina && b.maquina !== 'auto' ? String(b.maquina) : maquinaDaBitola_(r[ETQ_COL.bitola]);
-      r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who; r[ETQ_COL.maquina] = maq.slice(0, 20);
+      r[ETQ_COL.produzidoEm] = em; r[ETQ_COL.produzidoPor] = who; baixar(r, em, maq);
     }
     mudou = true;
     results.push({ id: b.id, status: 'ok' });
   });
   if (mudou) sh.getRange(2, 1, rows.length, ETQ_HEADERS.length).setValues(rows);
+  let lancadas = 0;
+  if (movs.length && dbSheet) {
+    try { lancadas = etqLancarProducao_(dbSheet, movs, who); } catch (e) { console.error('produção pela bipagem', e); }
+  }
 
   // Pedido que acabou de fechar produção ou carregamento → marca o checklist no Trello.
   const depois = etqResumo_(rows);
@@ -1479,5 +1630,5 @@ function etqBipar_(p, who) {
 
   const peds = {};
   bipes.forEach(b => { const k = String(b.ped || '').replace(/\D/g, ''); if (depois[k]) peds[k] = depois[k]; });
-  return { status: 'ok', results: results, resumo: peds };
+  return { status: 'ok', results: results, resumo: peds, lancadas: lancadas };
 }
