@@ -190,11 +190,11 @@ function etqAmpliarDesenho(txt) {
     const xs = [], ys = [];
     const ponto = (x, y) => { xs.push(x); ys.push(y); };
     let m;
-    const img = corpo.match(/(-?[\d.]+)\s+0(?:\.0+)?\s+0(?:\.0+)?\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+cm\s+\/[^\s]+\s+Do\b/);
+    const img = corpo.match(/(-?[\d.]+)\s+0(?:\.0+)?\s+0(?:\.0+)?\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+cm\s+\/([^\s/]+)\s+Do\b/);
     if (img) {
       const a = num(img[1]), d = num(img[2]), x = num(img[3]), y = num(img[4]);
       ponto(x, y); ponto(x + a, y + d);
-      b.img = { w: Math.abs(a), h: Math.abs(d) };
+      b.img = { w: Math.abs(a), h: Math.abs(d), nome: img[5] };
     } else if (/\bBT\b/.test(corpo)) {
       const tm = corpo.match(/(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+Tm\b/);
       const tf = corpo.match(/([\d.]+)\s+Tf\b/);
@@ -219,6 +219,7 @@ function etqAmpliarDesenho(txt) {
   const desenho = blocos.filter(b => b.img && Math.abs(b.img.w - b.img.h) > 8 && b.img.w > 40)
     .sort((a, b) => b.img.w * b.img.h - a.img.w * a.img.h)[0];
   if (!desenho) return { txt, ampliou: false };
+  const nao = { txt, ampliou: false, imagem: desenho.img.nome };
   const cy = (desenho.y0 + desenho.y1) / 2;
 
   // Moldura: linhas horizontais de ponta a ponta acima e abaixo do desenho.
@@ -227,7 +228,7 @@ function etqAmpliarDesenho(txt) {
   const cheias = horiz.filter(b => b.x1 - b.x0 > larg * 0.9);
   const acima = cheias.filter(b => b.y0 < cy).map(b => b.y0);
   const abaixo = cheias.filter(b => b.y0 > cy).map(b => b.y0);
-  if (!acima.length || !abaixo.length) return { txt, ampliou: false };
+  if (!acima.length || !abaixo.length) return nao;
   const topo = Math.max(...acima), base = Math.min(...abaixo);
   const esq = Math.min(...cheias.map(b => b.x0)), dir = Math.max(...cheias.map(b => b.x1));
 
@@ -237,20 +238,129 @@ function etqAmpliarDesenho(txt) {
   const livreTopo = Math.max(topo, ...cabeca.map(b => b.y1)) + 6;
   const qrs = blocos.filter(b => dentro(b) && b.img && Math.abs(b.img.w - b.img.h) <= 8 && b !== desenho);
   const grupo = blocos.filter(b => dentro(b) && b.y0 >= topo + 26 && !qrs.includes(b));
-  if (!grupo.includes(desenho)) return { txt, ampliou: false };
+  if (!grupo.includes(desenho)) return nao;
 
   const gx0 = Math.min(...grupo.map(b => b.x0)), gx1 = Math.max(...grupo.map(b => b.x1));
   const gy0 = Math.min(...grupo.map(b => b.y0)), gy1 = Math.max(...grupo.map(b => b.y1));
   const ax0 = esq + 8, ax1 = dir - 8, ay0 = livreTopo, ay1 = base - 6;
   const s = Math.min((ax1 - ax0) / (gx1 - gx0), (ay1 - ay0) / (gy1 - gy0), ETQ_DESENHO_MAX);
-  if (!(s > 1.1)) return { txt, ampliou: false };
+  if (!(s > 1.1)) return nao;
   const tx = (ax0 + ax1) / 2 - s * (gx0 + gx1) / 2;
   const ty = (ay0 + ay1) / 2 - s * (gy0 + gy1) / 2;
   const cm = `${s.toFixed(4)} 0 0 ${s.toFixed(4)} ${tx.toFixed(3)} ${ty.toFixed(3)} cm`;
 
   grupo.forEach(b => { linhas[b.ini] = linhas[b.ini] + eol + cm; });
   qrs.forEach(b => { for (let i = b.ini; i <= b.fim; i++) linhas[i] = linhas[i].replace(/\/[^\s]+\s+Do\b/, ''); });
-  return { txt: linhas.join(eol), ampliou: true, zoom: s };
+  return { txt: linhas.join(eol), ampliou: true, zoom: s, imagem: desenho.img.nome };
+}
+
+// Engrossa as linhas do desenho da peça. O desenho vem como imagem pequena (202×118,
+// JPEG colorido ou cinza compactado): amplia 4× com suavização, passa para preto e branco
+// puro e "engorda" o traço, e troca a imagem da página por um PNG nítido.
+// Imagens repetidas são feitas uma vez.
+const ETQ_DESENHO_ESCALA = 4;     // resolução do PNG novo em relação à imagem original
+const ETQ_DESENHO_CORTE = 170;    // cinza abaixo disto vira preto (mais alto = traço mais grosso)
+const ETQ_DESENHO_TRACO = 3;      // pixels (no PNG novo) acrescentados em volta de cada traço
+const ETQ_DESENHO_LETRA = 14;     // mancha menor que isto (px da imagem original) é letra: não engrossa
+
+async function etqEngrossarDesenho(pdf, page, nome, cache) {
+  const { PDFName, PDFRawStream } = window.PDFLib;
+  const res = page.node.Resources();
+  const xo = res && res.lookup(PDFName.of('XObject'));
+  if (!xo) return;
+  const ref = xo.get(PDFName.of(nome));
+  if (!ref) return;
+  const chave = String(ref);
+  if (!cache.has(chave)) cache.set(chave, (async () => {
+    const s = pdf.context.lookup(ref);
+    if (!(s instanceof PDFRawStream)) return null;
+    const d = s.dict, val = k => { const v = d.lookup(PDFName.of(k)); return v ? String(v) : ''; };
+    const filtro = val('Filter'), w0 = +val('Width'), h0 = +val('Height');
+    if (!(w0 > 0 && h0 > 0) || d.get(PDFName.of('SMask')) || d.get(PDFName.of('Decode'))) return null;
+    let bmp;
+    if (filtro === '/DCTDecode') {
+      bmp = await createImageBitmap(new Blob([s.contents], { type: 'image/jpeg' }));
+    } else if (filtro === '/FlateDecode' && val('ColorSpace') === '/DeviceGray' && val('BitsPerComponent') === '8' && !d.get(PDFName.of('DecodeParms'))) {
+      const cinza = window.PDFLib.decodePDFRawStream(s).decode();
+      if (cinza.length < w0 * h0) return null;
+      bmp = document.createElement('canvas');
+      bmp.width = w0; bmp.height = h0;
+      const c0 = bmp.getContext('2d'), id0 = c0.createImageData(w0, h0);
+      for (let i = 0; i < w0 * h0; i++) { id0.data[i * 4] = id0.data[i * 4 + 1] = id0.data[i * 4 + 2] = cinza[i]; id0.data[i * 4 + 3] = 255; }
+      c0.putImageData(id0, 0, 0);
+    } else return null;
+    // Traço comprido (linha do desenho) x letra (a, b, c…): só o traço comprido engrossa,
+    // senão as letrinhas da imagem entopem. Separa pelas manchas pretas da imagem original.
+    const c1 = document.createElement('canvas');
+    c1.width = w0; c1.height = h0;
+    const x1 = c1.getContext('2d', { willReadFrequently: true });
+    x1.fillStyle = '#fff'; x1.fillRect(0, 0, w0, h0); x1.drawImage(bmp, 0, 0);
+    const p1 = x1.getImageData(0, 0, w0, h0).data;
+    const escuro = new Uint8Array(w0 * h0);
+    for (let i = 0; i < w0 * h0; i++) escuro[i] = (p1[i * 4] + p1[i * 4 + 1] + p1[i * 4 + 2]) / 3 < 140 ? 1 : 0;
+    const traco = new Uint8Array(w0 * h0), visto = new Uint8Array(w0 * h0), pilha = [];
+    for (let i0 = 0; i0 < w0 * h0; i0++) {
+      if (!escuro[i0] || visto[i0]) continue;
+      const mancha = [];
+      let xa = 1e9, xb = -1, ya = 1e9, yb = -1;
+      visto[i0] = 1; pilha.push(i0);
+      while (pilha.length) {
+        const i = pilha.pop(), x = i % w0, y = (i / w0) | 0;
+        mancha.push(i);
+        if (x < xa) xa = x; if (x > xb) xb = x; if (y < ya) ya = y; if (y > yb) yb = y;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= w0 || ny >= h0) continue;
+          const j = ny * w0 + nx;
+          if (escuro[j] && !visto[j]) { visto[j] = 1; pilha.push(j); }
+        }
+      }
+      if (Math.max(xb - xa, yb - ya) >= ETQ_DESENHO_LETRA) mancha.forEach(i => { traco[i] = 1; });
+    }
+
+    const W = w0 * ETQ_DESENHO_ESCALA, H = h0 * ETQ_DESENHO_ESCALA;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, 0, 0, W, H);
+    const img = ctx.getImageData(0, 0, W, H), px = img.data;
+    const preto = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) {
+      const cinza = 0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2];
+      preto[i] = cinza < ETQ_DESENHO_CORTE ? 1 : 0;
+    }
+    // Só os pixels de traço comprido "espalham" (as letras ficam com o desenho original).
+    const semente = new Uint8Array(W * H);
+    for (let i = 0; i < W * H; i++) {
+      if (!preto[i]) continue;
+      const x = (i % W) / ETQ_DESENHO_ESCALA | 0, y = (i / W) / ETQ_DESENHO_ESCALA | 0;
+      if (traco[y * w0 + x]) semente[i] = 1;
+    }
+    // Engorda: espalha cada pixel preto na linha e depois na coluna (quadrado de lado 2r+1).
+    const r = ETQ_DESENHO_TRACO;
+    const linha = new Uint8Array(W * H);
+    for (let y = 0; y < H; y++) {
+      let ult = -1e9;
+      for (let x = 0; x < W; x++) { if (semente[y * W + x]) ult = x; if (x - ult <= r) linha[y * W + x] = 1; }
+      ult = 1e9;
+      for (let x = W - 1; x >= 0; x--) { if (semente[y * W + x]) ult = x; if (ult - x <= r) linha[y * W + x] = 1; }
+    }
+    const fim = new Uint8Array(W * H);
+    for (let x = 0; x < W; x++) {
+      let ult = -1e9;
+      for (let y = 0; y < H; y++) { if (linha[y * W + x]) ult = y; if (y - ult <= r) fim[y * W + x] = 1; }
+      ult = 1e9;
+      for (let y = H - 1; y >= 0; y--) { if (linha[y * W + x]) ult = y; if (ult - y <= r) fim[y * W + x] = 1; }
+    }
+    for (let i = 0; i < W * H; i++) { const v = fim[i] || preto[i] ? 0 : 255; px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = v; px[i * 4 + 3] = 255; }
+    ctx.putImageData(img, 0, 0);
+    const png = await pdf.embedPng(cv.toDataURL('image/png'));   // toDataURL: síncrono (toBlob trava em alguns navegadores)
+    return png.ref;
+  })().catch(e => { console.warn('Desenho não engrossado', e); return null; }));
+  const novo = await cache.get(chave);
+  if (novo) xo.set(PDFName.of(nome), novo);
 }
 
 function etqNegritoPagina(pdf, page) {
@@ -260,10 +370,10 @@ function etqNegritoPagina(pdf, page) {
   const refs = c instanceof PDFArray ? c.asArray() : [c];
   // Junta os pedaços (o desenho e as medidas podem cair em pedaços diferentes).
   let txt = refs.map(ref => etqBytesParaTexto(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('\n');
-  let ampliou = false;
-  try { const r = etqAmpliarDesenho(txt); txt = r.txt; ampliou = r.ampliou; } catch (e) { console.warn('Desenho não ampliado', e); }
+  let ampliou = false, imagem = null;
+  try { const r = etqAmpliarDesenho(txt); txt = r.txt; ampliou = r.ampliou; imagem = r.imagem || null; } catch (e) { console.warn('Desenho não ampliado', e); }
   page.node.set(PDFName.of('Contents'), pdf.context.register(pdf.context.flateStream(etqTextoParaBytes(etqNegritoConteudo(txt)))));
-  return ampliou;
+  return { ampliou, imagem };
 }
 
 // Lê as etiquetas e devolve { bytes: PDF com QR de rastreio, labels, semDados, semQr }.
@@ -276,10 +386,15 @@ async function etqPrepararPdf(bytes) {
   const labels = [];
   const vistos = new Set();
   let semDados = 0, qrsTrocados = 0, semQr = 0;
+  const cacheDesenho = new Map();
 
   for (let i = 0; i < src.numPages; i++) {
     let ampliou = false;
-    try { ampliou = etqNegritoPagina(pdf, pages[i]); } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
+    try {
+      const r = etqNegritoPagina(pdf, pages[i]);
+      ampliou = r.ampliou;
+      if (r.imagem) await etqEngrossarDesenho(pdf, pages[i], r.imagem, cacheDesenho);
+    } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
     const page = await src.getPage(i + 1);
     const tc = await page.getTextContent();
     const l = etqParsePage(tc.items);
