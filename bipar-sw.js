@@ -2,8 +2,8 @@
 // Página e script: busca na rede primeiro (sempre a versão nova) e usa a cópia
 // guardada só quando está offline. Bibliotecas e fontes: usa a cópia guardada.
 // Chamadas ao Apps Script (script.google.com) nunca passam pelo cache.
-const CACHE = 'ga-bipar-v4';
-const SHELL = ['bipar.html', 'bipar.js?v=2026-12-04-usb', 'bipar.webmanifest', 'assets/bipar-192.png',
+const CACHE = 'ga-bipar-v5';
+const SHELL = ['bipar.html', 'bipar.js?v=2026-12-04-usb2', 'bipar.webmanifest', 'assets/bipar-192.png',
   'https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js'];
 
 self.addEventListener('install', e => {

@@ -226,8 +226,9 @@ function escolherPedido(ped) {
 
 // ----------------------------------------------------------------- bipagem
 function lerQr(texto) {
-  // Leitor USB em teclado brasileiro (ABNT2) troca o "|" por outro símbolo: aceita qualquer separador.
-  const m = String(texto || '').trim().match(/^GA\D{1,3}(\d+)\D{1,3}(\d+)(?:\D{1,3}(\d*))?\D*$/i);
+  // Leitor USB com teclado em outro idioma troca letras e o "|" (ex.: "WF§201432§25571§3"):
+  // vale qualquer prefixo curto e qualquer separador, desde que venha pedido · seq · OS.
+  const m = String(texto || '').trim().match(/^\D{1,4}(\d{5,})\D{1,3}(\d+)(?:\D{1,3}(\d*))?\D*$/);
   return m ? { ped: m[1], seq: m[2], os: m[3] } : null;
 }
 
