@@ -50,6 +50,7 @@ function gravar(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } 
 function $(id) { return document.getElementById(id); }
 function esc(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 function hora(ms) { return ms ? new Date(ms).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''; }
+function quando(ms) { if (!ms) return ''; const d = new Date(ms); return d.toDateString() === new Date().toDateString() ? hora(ms) : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) + ' ' + hora(ms); }
 function kg(v) { return Number(v || 0).toLocaleString('pt-BR', { maximumFractionDigits: 1 }) + ' kg'; }
 function randomHex(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return Array.from(a, b => b.toString(16).padStart(2, '0')).join(''); }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -418,6 +419,47 @@ function renderCarga() {
       <div class="meta">${esc(l.bitola)} · ${kg(l.peso)}${l.qtde ? ' · ' + esc(l.qtde) + ' pç' : ''}${l.desc ? ' · ' + esc(l.desc) : ''}</div></div>
       ${modo === 'carga' ? `<span class="tag ${l.prodEm ? 'tag-wait' : 'tag-warn'}">${l.prodEm ? 'produzida' : 'sem baixa'}</span>` : '<span class="tag tag-warn">falta</span>'}</li>`).join('')
     : `<li class="empty">${total ? 'Nenhum feixe faltando neste pedido.' : 'Escolha o pedido ou bipe a primeira etiqueta.'}</li>`;
+
+  // Já bipadas: para passar para o sistema da empresa (botão Copiar cola no Excel).
+  const lista = feitasOrdenadas(p, modo);
+  $('feitasCard').hidden = !lista.length;
+  $('feitasTitle').textContent = `Já ${modo === 'carga' ? 'carregadas' : 'bipadas'} ${lista.length} · ${kg(pesoFeito)}`;
+  $('feitasList').innerHTML = lista.map(l => {
+    const em = modo === 'carga' ? l.cargaEm : l.prodEm;
+    const quem = modo === 'carga' ? l.cargaPor : l.maquina;
+    return `<li><div><div class="main faltam-seq">Seq ${esc(l.seq)} · OS ${esc(l.os)}</div>
+      <div class="meta">${esc(l.bitola)} · ${kg(l.peso)}${l.qtde ? ' · ' + esc(l.qtde) + ' pç' : ''}${quem ? ' · ' + esc(quem) : ''} · ${quando(em)}</div></div>
+      <span class="tag tag-ok">${modo === 'carga' ? 'carregada' : 'produzida'}</span></li>`;
+  }).join('');
+}
+
+function feitasOrdenadas(p, modo) {
+  const labels = p && p.labels ? [...p.labels.values()] : [];
+  return labels.filter(l => modo === 'carga' ? l.cargaEm : l.prodEm)
+    .sort((a, b) => Number(a.os) - Number(b.os) || Number(a.seq) - Number(b.seq));
+}
+
+// Copia as já bipadas do pedido como tabela (colunas separadas por TAB) para colar no Excel/sistema.
+async function copiarFeitas() {
+  const modo = prefs.modo;
+  const p = prefs.pedido && pedidos[prefs.pedido];
+  const lista = feitasOrdenadas(p, modo);
+  if (!lista.length) return;
+  const num = v => String(Number(v || 0).toFixed(2)).replace('.', ',');
+  const dataHora = t => { const d = new Date(t); return isNaN(d) ? '' : d.toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }); };
+  const cab = ['Pedido', 'OS', 'Seq', 'Bitola', 'Qtde', 'Peso (kg)', modo === 'carga' ? 'Carregado por' : 'Máquina', modo === 'carga' ? 'Carregado em' : 'Produzido em'];
+  const linhas = lista.map(l => [prefs.pedido, l.os, l.seq, l.bitola, l.qtde || '', num(l.peso),
+    (modo === 'carga' ? l.cargaPor : l.maquina) || '', dataHora(modo === 'carga' ? l.cargaEm : l.prodEm)]);
+  const texto = [cab, ...linhas].map(r => r.map(c => String(c == null ? '' : c).replace(/[\t\r\n]+/g, ' ')).join('\t')).join('\r\n');
+  try {
+    await navigator.clipboard.writeText(texto);
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = texto; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (e2) {}
+    ta.remove();
+  }
+  sinal('ok', `Copiado ✓ (${lista.length})`, `Lista do pedido ${esc(prefs.pedido)} copiada. Cole no Excel ou no sistema (Ctrl+V).`);
 }
 
 // Botão "O que falta?": mostra no quadro de resultado quais etiquetas faltam.
