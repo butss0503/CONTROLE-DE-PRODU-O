@@ -136,6 +136,49 @@ function etqDesenharQr(out, d, n, x, y, side, white, black) {
   out.drawSvgPath(d, { x: x + quiet * mod, y: y + side - quiet * mod, scale: mod, color: black, borderWidth: 0 });
 }
 
+// Engrossa as letras: o texto passa de "só preencher" (0 Tr) para
+// "preencher + contornar" (2 Tr) com um traço fino da mesma cor.
+// Cada texto da máquina vem dentro de q…Q, então o traço não vaza para as linhas.
+const ETQ_NEGRITO_W = 0.6;   // espessura do contorno (unidades da página; ~1 ponto da Zebra)
+
+function etqBytesParaTexto(u8) {
+  let s = '';
+  for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  return s;
+}
+function etqTextoParaBytes(s) {
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i) & 0xff;
+  return u8;
+}
+
+function etqNegritoConteudo(txt) {
+  let cor = '0 G';
+  // strings (literais e hex) passam intactas; operadores de cor e texto são reescritos
+  return txt.replace(/\((?:\\[\s\S]|[^\\)])*\)|<[^<>]*>|(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+k\b|(-?[\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)\s+rg\b|(-?[\d.]+)\s+g\b|\bBT\b|\b[0-7]\s+Tr\b/g,
+    (m, c, mm, y, k, r, gg, b, cinza) => {
+      if (m[0] === '(' || m[0] === '<') return m;
+      if (k !== undefined) { cor = `${c} ${mm} ${y} ${k} K`; return m; }
+      if (b !== undefined) { cor = `${r} ${gg} ${b} RG`; return m; }
+      if (cinza !== undefined) { cor = `${cinza} G`; return m; }
+      if (m === 'BT') return `BT 2 Tr ${cor} ${ETQ_NEGRITO_W} w`;
+      return /^0\s/.test(m) ? '2 Tr' : m;           // texto invisível/recorte (3, 7…) fica como está
+    });
+}
+
+function etqNegritoPagina(pdf, page) {
+  const { PDFName, PDFArray, decodePDFRawStream } = window.PDFLib;
+  const c = page.node.get(PDFName.of('Contents'));
+  if (!c) return;
+  const refs = c instanceof PDFArray ? c.asArray() : [c];
+  const novos = refs.map(ref => {
+    const s = pdf.context.lookup(ref);
+    const txt = etqBytesParaTexto(decodePDFRawStream(s).decode());
+    return pdf.context.register(pdf.context.flateStream(etqTextoParaBytes(etqNegritoConteudo(txt))));
+  });
+  page.node.set(PDFName.of('Contents'), novos.length === 1 ? novos[0] : pdf.context.obj(novos));
+}
+
 // Lê as etiquetas e devolve { bytes: PDF com QR de rastreio, labels, semDados, semQr }.
 async function etqPrepararPdf(bytes) {
   await etqLoadLibs();
@@ -148,6 +191,7 @@ async function etqPrepararPdf(bytes) {
   let semDados = 0, qrsTrocados = 0, semQr = 0;
 
   for (let i = 0; i < src.numPages; i++) {
+    try { etqNegritoPagina(pdf, pages[i]); } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
     const page = await src.getPage(i + 1);
     const tc = await page.getTextContent();
     const l = etqParsePage(tc.items);
