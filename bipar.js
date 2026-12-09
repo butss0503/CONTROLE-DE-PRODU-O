@@ -211,9 +211,35 @@ function carregarPedido(ped, forcar = false) {
     // Reaplica o que ainda está na fila deste celular.
     fila.filter(b => b.ped === ped).forEach(b => marcarLocal(p, b));
     renderCarga();
+    carregarDesenhos(ped);
     return p;
   }).catch(e => { p.carregando = null; throw e; });
   return p.carregando;
+}
+
+// Desenho (formato da peça) de cada etiqueta: vem uma vez por pedido.
+function carregarDesenhos(ped) {
+  const p = pedidos[ped];
+  if (!p || p.desenhos || p.buscandoDesenhos) return;
+  const falta = p.labels && [...p.labels.values()].some(l => l.desenho);
+  if (!falta) return;
+  p.buscandoDesenhos = true;
+  jsonp({ action: 'etqDesenhos', token: sessao.token, ped }).then(r => {
+    if (r.status === 'ok') { p.desenhos = r.desenhos || {}; renderCarga(); }
+  }).catch(() => {}).finally(() => { p.buscandoDesenhos = false; });
+}
+
+// A etiqueta "em miniatura": cabeçalho com os dados e o desenho da peça.
+function miniEtiqueta(p, l, tag) {
+  const url = l.desenho && p && p.desenhos && p.desenhos[l.desenho];
+  const dados = [l.pos && 'Pos ' + esc(l.pos), esc(l.bitola), l.aco && esc(l.aco), l.comp && 'Comp ' + esc(l.comp),
+    l.qtde && esc(l.qtde) + ' pç', kg(l.peso)].filter(Boolean).join(' · ');
+  const desenho = url ? `<img class="mini-desenho" src="${url}" alt="Desenho da peça">`
+    : (l.desenho ? '<div class="mini-sem">carregando desenho…</div>' : '');
+  return `<li class="mini"><div class="mini-cab"><div class="main faltam-seq">Seq ${esc(l.seq)} · OS ${esc(l.os)}</div>${tag}</div>
+    <div class="meta">${dados}</div>
+    ${l.desc || l.local ? `<div class="mini-desc">${esc(l.desc)}${l.local ? ' · ' + esc(l.local) : ''}</div>` : ''}
+    ${desenho}</li>`;
 }
 
 function escolherPedido(ped) {
@@ -414,10 +440,8 @@ function renderCarga() {
 
   const verbo = modo === 'carga' ? 'carregar' : 'produzir';
   $('faltamTitle').textContent = total && !faltam.length ? (modo === 'carga' ? 'Tudo carregado ✓' : 'Tudo produzido ✓') : `Faltam ${verbo} ${faltam.length}`;
-  $('faltamList').innerHTML = faltam.length ? faltam.map(l => `
-    <li><div><div class="main faltam-seq">Seq ${esc(l.seq)} · OS ${esc(l.os)}</div>
-      <div class="meta">${esc(l.bitola)} · ${kg(l.peso)}${l.qtde ? ' · ' + esc(l.qtde) + ' pç' : ''}${l.desc ? ' · ' + esc(l.desc) : ''}</div></div>
-      ${modo === 'carga' ? `<span class="tag ${l.prodEm ? 'tag-wait' : 'tag-warn'}">${l.prodEm ? 'produzida' : 'sem baixa'}</span>` : '<span class="tag tag-warn">falta</span>'}</li>`).join('')
+  $('faltamList').innerHTML = faltam.length ? faltam.map(l => miniEtiqueta(p, l,
+      modo === 'carga' ? `<span class="tag ${l.prodEm ? 'tag-wait' : 'tag-warn'}">${l.prodEm ? 'produzida' : 'sem baixa'}</span>` : '<span class="tag tag-warn">falta</span>')).join('')
     : `<li class="empty">${total ? 'Nenhum feixe faltando neste pedido.' : 'Escolha o pedido ou bipe a primeira etiqueta.'}</li>`;
 
   // Já bipadas: para passar para o sistema da empresa (botão Copiar cola no Excel).

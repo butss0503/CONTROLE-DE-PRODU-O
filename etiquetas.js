@@ -74,8 +74,22 @@ function etqParsePage(items) {
     peso: etqNumeroBR(valor(rotulo(/^Peso$/), abaixo)),
     qtde: valor(rotulo(/^Qtde$/), abaixo),
     desc: valor(rotulo(/^Desc\. Item:$/), l => aDireita(l, 300)).slice(0, 120),
+    pos: valor(rotulo(/^Pos:$/), l => aDireita(l, 40)).slice(0, 12),
+    aco: valor(rotulo(/^Aço:$/), l => aDireita(l, 40)).slice(0, 12),
+    ...etqCompLocal(header, rotulo(/^Peso$/)),
+    descY: (rotulo(/^Desc\. Item:$/) || {}).y || 0,
     stubY: stub.y
   };
+}
+
+// Comp. Unit e Local ficam na linha de baixo dos rótulos, à esquerda do "Peso"
+// (os dois rótulos às vezes vêm juntos num texto só).
+function etqCompLocal(header, peso) {
+  if (!peso) return { comp: '', local: '' };
+  const linha = header.filter(i => i.y < peso.y - 3 && i.y > peso.y - 16 && i.x < peso.x - 4).sort((a, b) => a.x - b.x);
+  const comp = linha.find(i => /^[\d.,]+$/.test(i.s) && i.x < 60);
+  const local = linha.find(i => i !== comp && i.x >= 55);
+  return { comp: comp ? comp.s.slice(0, 12) : '', local: local ? local.s.slice(0, 40) : '' };
 }
 
 function etqQrTexto(l) {
@@ -418,9 +432,79 @@ async function etqPrepararPdf(bytes) {
     const key = l.ped + '|' + l.seq;
     if (!vistos.has(key)) {
       vistos.add(key);
-      labels.push({ ped: l.ped, seq: l.seq, os: l.os, bitola: l.bitola, peso: l.peso, qtde: l.qtde, desc: l.desc });
+      labels.push({ ped: l.ped, seq: l.seq, os: l.os, bitola: l.bitola, peso: l.peso, qtde: l.qtde, desc: l.desc,
+        pos: l.pos, aco: l.aco, comp: l.comp, local: l.local,
+        _pag: i, _corte: l.descY ? { topo: l.descY - 5, base: l.stubY + 19 } : null });
     }
   }
   await src.destroy();
   return { bytes: await pdf.save(), labels, semDados, qrsTrocados, semQr };
+}
+
+// Recorta o desenho da peça (com as medidas) de cada etiqueta do PDF já pronto,
+// em preto e branco, para a tela de bipagem mostrar o formato. Desenhos iguais
+// viram um só. Devolve { desenhos: { id: dataURL } } e põe l.desenho = id.
+// Roda depois da impressão (não atrasa o diálogo de imprimir).
+const ETQ_MINI_LARG = 360;   // largura do recorte em pixels
+
+function etqHash(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(36) + s.length.toString(36);
+}
+
+async function etqDesenhosDoPdf(bytes, labels) {
+  await etqLoadLibs();
+  const doc = await window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+  const desenhos = {};
+  try {
+    for (const l of labels) {
+      const c = l._corte;
+      if (!c || !(c.topo - c.base > 20) || l._pag == null) continue;
+      try {
+        const page = await doc.getPage(l._pag + 1);
+        const [vx0, vy0, vx1, vy1] = page.view;
+        const x0 = vx0 + 13, x1 = Math.min(vx1, vx0 + 249);   // por dentro da moldura da etiqueta
+        const esc = ETQ_MINI_LARG / (x1 - x0);
+        const altura = Math.round((c.topo - c.base) * esc);
+        const cv = document.createElement('canvas');
+        cv.width = ETQ_MINI_LARG; cv.height = altura;
+        const ctx = cv.getContext('2d', { willReadFrequently: true });
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+        const vp = page.getViewport({ scale: esc, offsetX: -(x0 - vx0) * esc, offsetY: -(vy1 - c.topo) * esc });
+        await page.render({ canvasContext: ctx, viewport: vp }).promise;
+        page.cleanup();
+        // Preto e branco + corta o branco em volta.
+        const img = ctx.getImageData(0, 0, cv.width, cv.height), px = img.data;
+        let xa = 1e9, xb = -1, ya = 1e9, yb = -1;
+        for (let y = 0; y < cv.height; y++) for (let x = 0; x < cv.width; x++) {
+          const i = (y * cv.width + x) * 4;
+          const v = (px[i] + px[i + 1] + px[i + 2]) / 3 < 150 ? 0 : 255;
+          px[i] = px[i + 1] = px[i + 2] = v; px[i + 3] = 255;
+          if (!v) { if (x < xa) xa = x; if (x > xb) xb = x; if (y < ya) ya = y; if (y > yb) yb = y; }
+        }
+        if (xb < 0) continue;                                  // sem desenho
+        ctx.putImageData(img, 0, 0);
+        const m = 6;
+        xa = Math.max(0, xa - m); ya = Math.max(0, ya - m);
+        xb = Math.min(cv.width - 1, xb + m); yb = Math.min(cv.height - 1, yb + m);
+        const out = document.createElement('canvas');
+        out.width = xb - xa + 1; out.height = yb - ya + 1;
+        out.getContext('2d').drawImage(cv, xa, ya, out.width, out.height, 0, 0, out.width, out.height);
+        const url = out.toDataURL('image/png');
+        if (url.length > 45000) continue;                      // grande demais para a planilha
+        const id = etqHash(url);
+        desenhos[id] = url;
+        l.desenho = id;
+      } catch (e) { console.warn('Desenho não recortado', l.ped, l.seq, e); }
+    }
+  } finally {
+    await doc.destroy();
+  }
+  return { desenhos };
+}
+
+// Tira os campos internos antes de mandar para a nuvem.
+function etqLimparLabels(labels) {
+  return labels.map(l => { const o = {}; Object.keys(l).forEach(k => { if (k[0] !== '_') o[k] = l[k]; }); return o; });
 }

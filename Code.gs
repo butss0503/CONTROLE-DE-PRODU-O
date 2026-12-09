@@ -398,7 +398,7 @@ function doGet(e) {
     }
 
     // Etiquetas e rastreio (qualquer usuário logado).
-    if (params.action === 'etqPedido' || params.action === 'etqPedidos') {
+    if (params.action === 'etqPedido' || params.action === 'etqPedidos' || params.action === 'etqDesenhos') {
       return respond_(handleEtqGet_(sheet, params), callback);
     }
 
@@ -1201,7 +1201,10 @@ function testarModelo() {
 // ============================================================================
 const ETQ_SHEET_NAME = 'Etiquetas';
 const ETQ_HEADERS = ['chave', 'pedido', 'seq', 'os', 'bitola', 'peso', 'qtde', 'descricao', 'cardId', 'cartao',
-  'impressoEm', 'impressoPor', 'produzidoEm', 'produzidoPor', 'maquina', 'carregadoEm', 'carregadoPor', 'carga', 'kgLancado'];
+  'impressoEm', 'impressoPor', 'produzidoEm', 'produzidoPor', 'maquina', 'carregadoEm', 'carregadoPor', 'carga', 'kgLancado',
+  'desenho', 'pos', 'aco', 'comp', 'local'];
+const ETQ_TEXTO = ['desenho', 'pos', 'aco', 'comp', 'local'];   // colunas que a planilha não pode converter em número
+const ETQ_DESENHOS_SHEET = 'EtqDesenhos';   // formato da peça (PNG) de cada etiqueta, um por desenho diferente
 const ETQ_COL = ETQ_HEADERS.reduce((o, h, i) => { o[h] = i; return o; }, {});
 const ETQ_MAX_REGISTRO = 2000;   // etiquetas por cadastro
 const ETQ_MAX_BIPES = 300;       // bipagens por envio
@@ -1222,8 +1225,49 @@ function etqSheet_() {
     sh.getRange('A:C').setNumberFormat('@');   // pedido e seq como texto
   } else if (sh.getRange(1, ETQ_HEADERS.length).getValue() !== ETQ_HEADERS[ETQ_HEADERS.length - 1]) {
     sh.getRange(1, 1, 1, ETQ_HEADERS.length).setValues([ETQ_HEADERS]).setFontWeight('bold');   // coluna nova
+  } else return sh;
+  ETQ_TEXTO.forEach(h => { const c = ETQ_COL[h] + 1; sh.getRange(1, c, sh.getMaxRows(), 1).setNumberFormat('@'); });
+  return sh;
+}
+
+function etqDesenhosSheet_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(ETQ_DESENHOS_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(ETQ_DESENHOS_SHEET);
+    sh.getRange(1, 1, 1, 3).setValues([['id', 'png', 'criadoEm']]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    sh.getRange('A:B').setNumberFormat('@');
   }
   return sh;
+}
+
+// Guarda os desenhos novos ({ id: 'data:image/png;base64,…' }). Os que já existem ficam.
+function etqGuardarDesenhos_(desenhos) {
+  if (!desenhos || typeof desenhos !== 'object') return 0;
+  const ids = Object.keys(desenhos).filter(id => /^[a-z0-9]{4,20}$/.test(id) &&
+    typeof desenhos[id] === 'string' && desenhos[id].indexOf('data:image/png;base64,') === 0 && desenhos[id].length <= 45000).slice(0, ETQ_MAX_REGISTRO);
+  if (!ids.length) return 0;
+  const sh = etqDesenhosSheet_();
+  const n = sh.getLastRow() - 1;
+  const ja = {};
+  if (n > 0) sh.getRange(2, 1, n, 1).getValues().forEach(r => { ja[String(r[0])] = true; });
+  const agora = new Date();
+  const novos = ids.filter(id => !ja[id]).map(id => [id, desenhos[id], agora]);
+  if (novos.length) sh.getRange(n + 2, 1, novos.length, 3).setValues(novos);
+  return novos.length;
+}
+
+// Desenhos usados pelas etiquetas de um pedido: { id: dataURL }.
+function etqDesenhosDoPedido_(rows, ped) {
+  const quero = {};
+  rows.forEach(r => { if (String(r[ETQ_COL.pedido]) === ped && r[ETQ_COL.desenho]) quero[String(r[ETQ_COL.desenho])] = true; });
+  const out = {};
+  if (!Object.keys(quero).length) return out;
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(ETQ_DESENHOS_SHEET);
+  const n = sh ? sh.getLastRow() - 1 : 0;
+  if (n > 0) sh.getRange(2, 1, n, 2).getValues().forEach(r => { if (quero[String(r[0])]) out[String(r[0])] = String(r[1]); });
+  return out;
 }
 
 function etqKey_(ped, seq) {
@@ -1244,6 +1288,8 @@ function etqPublic_(r) {
     ped: String(r[ETQ_COL.pedido]), seq: String(r[ETQ_COL.seq]), os: String(r[ETQ_COL.os]),
     bitola: String(r[ETQ_COL.bitola]), peso: Number(r[ETQ_COL.peso]) || 0, qtde: String(r[ETQ_COL.qtde]),
     desc: String(r[ETQ_COL.descricao]),
+    desenho: String(r[ETQ_COL.desenho] || ''), pos: String(r[ETQ_COL.pos] || ''), aco: String(r[ETQ_COL.aco] || ''),
+    comp: String(r[ETQ_COL.comp] || ''), local: String(r[ETQ_COL.local] || ''),
     prodEm: etqMs_(r[ETQ_COL.produzidoEm]), prodPor: String(r[ETQ_COL.produzidoPor] || ''), maquina: String(r[ETQ_COL.maquina] || ''),
     cargaEm: etqMs_(r[ETQ_COL.carregadoEm]), cargaPor: String(r[ETQ_COL.carregadoPor] || ''), carga: String(r[ETQ_COL.carga] || '')
   };
@@ -1288,6 +1334,7 @@ function handleEtqGet_(sheet, params) {
   }
   const ped = String(params.ped || '').replace(/\D/g, '');
   if (!ped) return { status: 'error', message: 'Informe o pedido.' };
+  if (params.action === 'etqDesenhos') return { status: 'ok', ped: ped, desenhos: etqDesenhosDoPedido_(rows, ped) };
   const labels = rows.filter(r => String(r[ETQ_COL.pedido]) === ped).map(etqPublic_)
     .sort((a, b) => Number(a.os) - Number(b.os) || Number(a.seq) - Number(b.seq));
   return { status: 'ok', ped: ped, labels: labels, cardId: labels.length ? String(rows.find(r => String(r[ETQ_COL.pedido]) === ped)[ETQ_COL.cardId]) : '' };
@@ -1525,13 +1572,20 @@ function etqRegistrar_(p, who) {
     const vals = [key, String(l.ped).replace(/\D/g, ''), String(l.seq).replace(/\D/g, ''), String(l.os || '').slice(0, 10),
       String(l.bitola || '').slice(0, 12), Number(l.peso) || 0, String(l.qtde || '').slice(0, 12), String(l.desc || '').slice(0, 120),
       cardId, cartao, agora, who];
+    const extra = r => {
+      r[ETQ_COL.desenho] = /^[a-z0-9]{4,20}$/.test(String(l.desenho || '')) ? String(l.desenho) : '';
+      r[ETQ_COL.pos] = String(l.pos || '').slice(0, 12); r[ETQ_COL.aco] = String(l.aco || '').slice(0, 12);
+      r[ETQ_COL.comp] = String(l.comp || '').slice(0, 12); r[ETQ_COL.local] = String(l.local || '').slice(0, 40);
+    };
     if (key in index) {
       const r = rows[index[key]];
       for (let c = 0; c < vals.length; c++) r[c] = vals[c];
+      extra(r);
       atualizadas++;
     } else {
       index[key] = -1;
       while (vals.length < ETQ_HEADERS.length) vals.push('');
+      extra(vals);
       novas.push(vals);
     }
   });
@@ -1553,7 +1607,9 @@ function etqRegistrar_(p, who) {
     const sobra = rows.length - todas.length;
     if (sobra > 0) sh.getRange(2 + todas.length, 1, sobra, ETQ_HEADERS.length).clearContent();
   }
-  return { status: 'ok', novas: novas.length, atualizadas: atualizadas, removidas: removidas, mantidasBipadas: mantidas };
+  let desenhosNovos = 0;
+  try { desenhosNovos = etqGuardarDesenhos_(p.desenhos); } catch (e) { console.warn('Desenhos', e); }
+  return { status: 'ok', novas: novas.length, atualizadas: atualizadas, removidas: removidas, mantidasBipadas: mantidas, desenhos: desenhosNovos };
 }
 
 // Aplica um lote de bipagens. Cada bipagem: { id, ped, seq, modo: 'prod'|'carga', maquina, carga, em }

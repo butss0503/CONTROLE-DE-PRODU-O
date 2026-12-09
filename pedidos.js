@@ -495,9 +495,16 @@ async function onPedidoPdfChosen(input) {
 }
 
 // Cadastro em segundo plano: a impressão não espera a nuvem.
-async function registrarEtiquetas(cardId, cardName, labels) {
+// Os desenhos (formato da peça) vão junto, para a tela de bipagem mostrar.
+async function registrarEtiquetas(cardId, cardName, labels, pdfBytes) {
   if (!canScan()) return;
-  const r = await cloudAction({ action: 'etqRegistrar', token: sessionToken(), cardId, cardName, labels }, { attempts: 12 });
+  let desenhos = {};
+  if (pdfBytes) {
+    try { desenhos = (await etqDesenhosDoPdf(pdfBytes, labels)).desenhos; }
+    catch (e) { console.warn('Desenhos das etiquetas', e); }
+  }
+  labels = etqLimparLabels(labels);
+  const r = await cloudAction({ action: 'etqRegistrar', token: sessionToken(), cardId, cardName, labels, desenhos }, { attempts: 16 });
   if (r.status === 'ok') {
     showToast(`${labels.length} etiquetas prontas para bipar (${cardName}).`);
     loadPedidos(true, { quiet: true });
@@ -529,7 +536,7 @@ async function printPedidoPdf(cardId) {
       const prep = await etqPrepararPdf(bytes);
       if (prep.labels.length) {
         bytes = prep.bytes;
-        registrarEtiquetas(cardId, card ? card.name : '', prep.labels);
+        registrarEtiquetas(cardId, card ? card.name : '', prep.labels, prep.bytes);
         if (prep.semQr) showToast(`${prep.semQr} etiqueta(s) sem destacável com QR: não vão dar para bipar.`, 'warn');
       } else {
         showToast('Não achei Pedido/Seq no PDF: imprimindo sem QR de rastreio.', 'warn');

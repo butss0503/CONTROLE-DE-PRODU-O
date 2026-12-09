@@ -101,6 +101,11 @@
     .feitas-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
     .feitas-top h2 { margin: 0; }
     .btn-copiar { min-height: 36px; padding: 6px 14px; font-size: 0.8rem; }
+    .list li.mini { display: flex; flex-direction: column; gap: 4px; }
+    .mini-cab { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .mini-desc { font-size: 0.8rem; font-weight: 700; color: var(--text-2); }
+    .mini-desenho { display: block; width: 100%; max-width: 360px; max-height: 170px; object-fit: contain; margin-top: 4px; padding: 6px; border-radius: 8px; background: #fff; }
+    .mini-sem { font-size: 0.74rem; color: var(--mute); }
     .faltam-seq { font-family: var(--font-num); font-weight: 800; font-size: 1.05rem; }
     .result-sub .faltam-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .result-sub .faltam-chips span { font-family: var(--font-num); font-weight: 800; padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,0.25); }
@@ -221,7 +226,7 @@
   </main>
 
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" defer></script>
-  <script src="bipar.js?v=2026-12-04-feitas"></script>
+  <script src="bipar.js?v=2026-12-09-mini"></script>
   <script>
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('bipar-sw.js', { scope: 'bipar' }).catch(() => {});
   </script>
