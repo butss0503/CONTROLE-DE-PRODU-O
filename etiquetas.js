@@ -49,7 +49,7 @@ function etqNumeroBR(raw) {
 
 // Lê os campos da etiqueta grande pela posição dos rótulos na página.
 function etqParsePage(items) {
-  const it = items.filter(i => i.str && i.str.trim()).map(i => ({ s: i.str.trim(), x: i.transform[4], y: i.transform[5] }));
+  const it = items.filter(i => i.str && i.str.trim()).map(i => ({ s: i.str.trim(), x: i.transform[4], y: i.transform[5], w: i.width || 0 }));
   const peds = it.filter(i => /^Ped:/.test(i.s)).sort((a, b) => b.y - a.y);
   if (peds.length < 2) return null;
   const topo = peds[0], stub = peds[1];
@@ -73,6 +73,7 @@ function etqParsePage(items) {
     bitola: etqBitolaLabel(valor(rotulo(/^Bit:$/), l => aDireita(l, 40))),
     peso: etqNumeroBR(valor(rotulo(/^Peso$/), abaixo)),
     qtde: valor(rotulo(/^Qtde$/), abaixo),
+    qtdePos: (() => { const lab = rotulo(/^Qtde$/), v = abaixo(lab); return lab && v ? { x: v.x, y: v.y, w: v.w, labY: lab.y, labX: lab.x } : null; })(),
     desc: valor(rotulo(/^Desc\. Item:$/), l => aDireita(l, 300)).slice(0, 120),
     pos: valor(rotulo(/^Pos:$/), l => aDireita(l, 40)).slice(0, 12),
     aco: valor(rotulo(/^Aço:$/), l => aDireita(l, 40)).slice(0, 12),
@@ -377,7 +378,53 @@ async function etqEngrossarDesenho(pdf, page, nome, cache) {
   if (novo) xo.set(PDFName.of(nome), novo);
 }
 
-function etqNegritoPagina(pdf, page) {
+// Aumenta o número da quantidade (Qtde) dentro da própria célula: cresce para a
+// esquerda e para cima a partir do canto direito, descendo até perto da linha de
+// baixo, sem encostar no rótulo "Qtde". q = posição do número lida pelo pdf.js (pt).
+const ETQ_QTDE_MAX = 1.8;   // zoom máximo do número da quantidade
+
+function etqAumentarQtde(txt, q) {
+  if (!q || !(q.w > 0)) return txt;
+  const ctm = txt.match(/^\s*([\d.]+)\s+0(?:\.0+)?\s+0(?:\.0+)?\s+-([\d.]+)\s+0(?:\.0+)?\s+([\d.]+)\s+cm/);
+  if (!ctm || Math.abs(parseFloat(ctm[1]) - parseFloat(ctm[2])) > 1e-6) return txt;
+  const a = parseFloat(ctm[1]), H = parseFloat(ctm[3]);
+  const u = (x, y) => [x / a, (H - y) / a];
+  const [x0, y0] = u(q.x, q.y), [x1] = u(q.x + q.w, q.y), [labX, labY] = u(q.labX, q.labY);
+  const eol = txt.includes('\r\n') ? '\r\n' : '\n';
+  const linhas = txt.split(/\r?\n/);
+  // bloco q…Q do texto da quantidade (Tm no ponto lido) e a fonte dele
+  let ini = -1, tam = 0;
+  for (let i = 0; i < linhas.length; i++) {
+    const m = linhas[i].match(/^1 0 0(?:\.0+)? -1 ([\d.]+) ([\d.]+) Tm/);
+    if (!m || Math.abs(parseFloat(m[1]) - x0) > 1.5 || Math.abs(parseFloat(m[2]) - y0) > 1.5) continue;
+    for (let k = i; k >= 0 && k > i - 8; k--) {
+      const tf = linhas[k].match(/([\d.]+)\s+Tf/); if (tf && !tam) tam = parseFloat(tf[1]);
+      if (linhas[k].trim() === 'q') { ini = k; break; }
+    }
+    break;
+  }
+  if (ini < 0 || !tam) return txt;
+  // linha horizontal logo abaixo do número (fundo da célula)
+  let fundo = 1e9;
+  const re = /([\d.]+) ([\d.]+) m\s*\r?\n([\d.]+) ([\d.]+) l/g;
+  let m;
+  while ((m = re.exec(txt))) {
+    const ya = parseFloat(m[2]), yb = parseFloat(m[4]), xa = Math.min(parseFloat(m[1]), parseFloat(m[3])), xb = Math.max(parseFloat(m[1]), parseFloat(m[3]));
+    if (Math.abs(ya - yb) < 0.1 && ya > y0 && ya < fundo && xa <= x0 && xb >= x1) fundo = ya;
+  }
+  if (fundo > y0 + 3 * tam) return txt;
+  const base = fundo - 2;                       // nova linha de base
+  const topo = labY + 2;                        // não sobe além do rótulo
+  const alto = 0.72 * tam;                      // altura dos algarismos
+  const largo = x1 - x0;
+  const s = Math.min(ETQ_QTDE_MAX, (base - topo) / alto, (x1 - (labX - 6)) / largo);
+  if (!(s > 1.05)) return txt;
+  const tx = x1 - s * x1, ty = base - s * y0;
+  linhas[ini] = linhas[ini] + eol + `${s.toFixed(4)} 0 0 ${s.toFixed(4)} ${tx.toFixed(3)} ${ty.toFixed(3)} cm`;
+  return linhas.join(eol);
+}
+
+function etqNegritoPagina(pdf, page, l) {
   const { PDFName, PDFArray, decodePDFRawStream } = window.PDFLib;
   const c = page.node.get(PDFName.of('Contents'));
   if (!c) return;
@@ -386,6 +433,7 @@ function etqNegritoPagina(pdf, page) {
   let txt = refs.map(ref => etqBytesParaTexto(decodePDFRawStream(pdf.context.lookup(ref)).decode())).join('\n');
   let ampliou = false, imagem = null;
   try { const r = etqAmpliarDesenho(txt); txt = r.txt; ampliou = r.ampliou; imagem = r.imagem || null; } catch (e) { console.warn('Desenho não ampliado', e); }
+  try { if (l) txt = etqAumentarQtde(txt, l.qtdePos); } catch (e) { console.warn('Qtde não aumentada', e); }
   page.node.set(PDFName.of('Contents'), pdf.context.register(pdf.context.flateStream(etqTextoParaBytes(etqNegritoConteudo(txt)))));
   return { ampliou, imagem };
 }
@@ -403,15 +451,15 @@ async function etqPrepararPdf(bytes) {
   const cacheDesenho = new Map();
 
   for (let i = 0; i < src.numPages; i++) {
-    let ampliou = false;
-    try {
-      const r = etqNegritoPagina(pdf, pages[i]);
-      ampliou = r.ampliou;
-      if (r.imagem) await etqEngrossarDesenho(pdf, pages[i], r.imagem, cacheDesenho);
-    } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
     const page = await src.getPage(i + 1);
     const tc = await page.getTextContent();
     const l = etqParsePage(tc.items);
+    let ampliou = false;
+    try {
+      const r = etqNegritoPagina(pdf, pages[i], l);
+      ampliou = r.ampliou;
+      if (r.imagem) await etqEngrossarDesenho(pdf, pages[i], r.imagem, cacheDesenho);
+    } catch (e) { console.warn('Não deu para engrossar o texto da página', i + 1, e); }
     if (!l) { page.cleanup(); semDados++; continue; }
     let slots = [];
     try { slots = await etqQrSlots(page); } catch (e) { console.warn('QRs da máquina não localizados na página', i + 1, e); }
