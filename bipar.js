@@ -259,6 +259,26 @@ function lerQr(texto) {
   return m ? { ped: m[1], seq: m[2], os: m[3] } : null;
 }
 
+// Leitor USB às vezes perde teclas ("WF§202§32812§"): o pedido chega cortado.
+// Procura a Seq exata nos pedidos cadastrados que combinam com o pedaço lido
+// e só aceita se existir em UM pedido. Devolve null quando não dá para ter certeza.
+async function resolverQrParcial(texto) {
+  const m = String(texto || '').trim().match(/^\D{1,4}(\d{3,})\D{1,3}(\d{4,})(?:\D{1,3}\d*)?\D*$/);
+  if (!m) return null;
+  const combina = ped => { let i = 0; for (const c of ped) if (c === m[1][i]) i++; return i === m[1].length; };
+  const peds = [...new Set([prefs.pedido, ...listaPedidos.map(p => p.ped)])].filter(ped => ped && combina(ped));
+  if (!peds.length || peds.length > 12) return null;
+  let achados;
+  try {
+    achados = await Promise.race([
+      Promise.all(peds.map(ped => carregarPedido(ped).then(p => p.labels.get(m[2]) ? { ped, seq: m[2], os: p.labels.get(m[2]).os } : null))),
+      sleep(10000).then(() => null)
+    ]);
+  } catch (e) { return null; }
+  achados = (achados || []).filter(Boolean);
+  return achados.length === 1 ? achados[0] : null;
+}
+
 function marcarLocal(p, b) {
   const l = p.labels && p.labels.get(b.seq);
   if (!l) return;
@@ -270,8 +290,8 @@ async function aoLerQr(texto) {
   const agora = Date.now();
   if (texto === ultimoQr.texto && agora - ultimoQr.em < MESMO_QR_MS) return;
   ultimoQr = { texto, em: agora };
-  const q = lerQr(texto);
-  if (!q) return sinal('bad', 'Não é o QR de rastreio', 'Aponte para o QR de um destacável (etiqueta impressa pelo dashboard).');
+  const q = lerQr(texto) || await resolverQrParcial(texto);
+  if (!q) return sinal('bad', 'Não é o QR de rastreio', `O leitor leu "${esc(String(texto).slice(0, 40))}". Bipe o QR de um destacável (etiqueta impressa pelo dashboard).`);
   await bipar(q);
 }
 
@@ -686,8 +706,7 @@ window.addEventListener('keydown', e => {
       e.preventDefault(); e.stopPropagation();
       const texto = usbBuf; usbBuf = '';
       const q = lerQr(texto);
-      if (q) aoLerQr(`GA|${q.ped}|${q.seq}|${q.os}`);
-      else sinal('bad', 'Não é o QR de rastreio', `O leitor leu "${esc(texto.slice(0, 40))}". Bipe o QR de um destacável.`);
+      aoLerQr(q ? `GA|${q.ped}|${q.seq}|${q.os}` : texto);
     }
     return;
   }
