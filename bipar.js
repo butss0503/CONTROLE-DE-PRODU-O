@@ -455,6 +455,8 @@ function renderCarga() {
   bar.classList.toggle('is-done', total > 0 && !faltam.length);
   bar.firstElementChild.style.width = (total ? (feitos.length / total) * 100 : 0) + '%';
   $('btnFalta').disabled = !total;
+  $('btnBaixarTodas').hidden = !faltam.length;
+  $('btnBaixarTodas').textContent = modo === 'carga' ? `Marcar todas como carregadas (${faltam.length})` : `Dar baixa em todas que faltam (${faltam.length})`;
   $('btnZerar').hidden = !feitos.length;
   $('btnZerar').textContent = modo === 'carga' ? 'Zerar carregamento deste pedido' : 'Zerar produção deste pedido';
 
@@ -613,6 +615,99 @@ async function zerarPedido() {
   const r = await desfazerNaNuvem(ped, modo, [], true);
   if (!r && !daFila) return;
   await depoisDeDesfazer(ped, modo, Object.assign({ desfeitas: 0, bloqueadas: 0 }, r || {}, { todas: true, seqs: [] }), daFila);
+}
+
+// ----------------------------------------------------------------- baixa automática
+// Dá baixa de uma vez em tudo que falta no pedido, no modo atual, sem bipar.
+// A confirmação fica na própria tela: numa janela confirm() o Enter do leitor USB
+// aceitaria sozinho. Na produção cada etiqueta vai para a máquina da sua bitola.
+let baixaPendente = null;        // { ped, modo, seqs } esperando o "Confirmar"
+let ultimaBaixa = null;          // { ped, modo, seqs } para desfazer só este lote
+
+function maquinaDaBaixa(l) {
+  return maquinaDaBitola(l.bitola) || (prefs.maquina !== 'auto' ? prefs.maquina : '');
+}
+
+async function baixarTodas() {
+  const ped = prefs.pedido, modo = prefs.modo;
+  if (!ped) return;
+  baixaPendente = null;
+  if (!navigator.onLine) return sinal('bad', 'Sem internet', 'A baixa automática precisa de internet para conferir o que falta.');
+  resultado('', 'Conferindo o pedido…', 'Buscando na nuvem o que ainda falta.');
+  $('btnBaixarTodas').disabled = true;
+  let p;
+  try { p = await carregarPedido(ped, true); }
+  catch (e) { return sinal('bad', 'Não deu para conferir', 'A nuvem não respondeu. Nenhuma baixa foi feita; tente de novo.'); }
+  finally { $('btnBaixarTodas').disabled = false; }
+  if (prefs.pedido !== ped || prefs.modo !== modo) return;
+
+  const faltam = faltantes(p, modo);
+  if (!faltam.length) return sinal('ok', 'Nada faltando ✓', `O pedido ${esc(ped)} já está completo.`);
+  const vao = modo === 'carga' ? faltam : faltam.filter(maquinaDaBaixa);
+  const semMaquina = faltam.length - vao.length;
+  if (!vao.length) return sinal('warn', 'Bitola sem máquina', 'Escolha a máquina na lista e tente de novo.');
+
+  // Peso que entra na produção do mês, por máquina (carregar sem baixa também produz).
+  const porMaquina = {};
+  vao.filter(l => !l.prodEm).forEach(l => {
+    const m = modo === 'carga' ? maquinaDaBitola(l.bitola) : maquinaDaBaixa(l);
+    if (m) porMaquina[m] = (porMaquina[m] || 0) + (l.peso || 0);
+  });
+  const maquinas = Object.keys(porMaquina).map(m => `<span>${esc(m)} · ${kg(porMaquina[m])}</span>`).join('');
+  baixaPendente = { ped, modo, seqs: vao.map(l => l.seq) };
+  sinal('warn', modo === 'carga' ? `Marcar ${vao.length} como carregadas?` : `Dar baixa em ${vao.length} etiquetas?`,
+    `Pedido <strong>${esc(ped)}</strong> · <strong>${kg(vao.reduce((a, l) => a + (l.peso || 0), 0))}</strong>, sem bipar.` +
+    (modo === 'carga' && prefs.carga ? ` Carga ${esc(prefs.carga)}.` : '') +
+    (maquinas ? `<br>Entra na produção do mês:<div class="faltam-chips">${maquinas}</div>` : '') +
+    (semMaquina ? `<br>${semMaquina} sem bitola reconhecida fica(m) de fora.` : '') +
+    `<div class="confirma"><button class="btn" onclick="confirmarBaixarTodas()">Confirmar</button>
+      <button class="btn-ghost" onclick="cancelarBaixarTodas()">Cancelar</button></div>`);
+  $('result').scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function cancelarBaixarTodas() {
+  baixaPendente = null;
+  resultado('', 'Cancelado', 'Nenhuma baixa foi feita.');
+}
+
+function confirmarBaixarTodas() {
+  const x = baixaPendente;
+  baixaPendente = null;
+  if (!x) return;
+  if (x.ped !== prefs.pedido || x.modo !== prefs.modo) return sinal('warn', 'O pedido mudou', 'Nenhuma baixa foi feita. Toque no botão de novo.');
+  const p = pedidos[x.ped];
+  const vao = faltantes(p, x.modo).filter(l => x.seqs.includes(l.seq));
+  if (!vao.length) return sinal('ok', 'Nada faltando ✓', `O pedido ${esc(x.ped)} já está completo.`);
+  const em = Date.now();
+  vao.forEach(l => {
+    const b = { id: randomHex(6), ped: x.ped, seq: l.seq, modo: x.modo, maquina: x.modo === 'carga' ? 'auto' : maquinaDaBaixa(l), carga: prefs.carga, em };
+    fila.push(b);
+    marcarLocal(p, b);
+  });
+  gravar(FILA_KEY, fila);
+  ultimaBaixa = { ped: x.ped, modo: x.modo, seqs: vao.map(l => l.seq) };
+  atualizarSync();
+  renderCarga();
+  sinal('ok', x.modo === 'carga' ? `${vao.length} carregadas ✓` : `Baixa feita em ${vao.length} ✓`,
+    `Pedido <strong>${esc(x.ped)}</strong> · <strong>${kg(vao.reduce((a, l) => a + (l.peso || 0), 0))}</strong>. Espere aparecer "tudo enviado" no topo antes de fechar.` +
+    '<br><button class="btn-ghost btn-desfazer" onclick="desfazerUltimaBaixa()">Desfazer esta baixa</button>');
+  enviarFila();
+}
+
+// Desfaz só as etiquetas do último lote; as bipadas de verdade continuam.
+async function desfazerUltimaBaixa() {
+  const x = ultimaBaixa;
+  if (!x) return;
+  const doLote = b => b.ped === x.ped && b.modo === x.modo && x.seqs.includes(b.seq);
+  if (fila.some(doLote)) {
+    alert('Ainda está enviando. Espere aparecer "tudo enviado" no topo e toque em Desfazer de novo.');
+    return;
+  }
+  if (!confirm(`Desfazer a baixa automática de ${x.seqs.length} etiqueta(s) do pedido ${x.ped}?`)) return;
+  const r = await desfazerNaNuvem(x.ped, x.modo, x.seqs, false);
+  if (!r) return;
+  ultimaBaixa = null;
+  await depoisDeDesfazer(x.ped, x.modo, Object.assign({ desfeitas: 0, bloqueadas: 0 }, r, { todas: false, seqs: x.seqs }), 0);
 }
 
 // ----------------------------------------------------------------- câmera

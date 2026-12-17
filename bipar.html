@@ -95,6 +95,9 @@
     .btn-falta { margin-top: 12px; }
     .btn:disabled { opacity: 0.4; cursor: default; }
     .btn-zerar { margin-top: 8px; color: var(--bad); border-color: rgba(248, 113, 113, 0.5); }
+    .btn-baixar { margin-top: 8px; color: var(--ok); border-color: rgba(52, 211, 153, 0.5); }
+    .btn-baixar:disabled { opacity: 0.4; cursor: default; }
+    .confirma { display: flex; gap: 8px; margin-top: 12px; }
     .btn-desfazer { min-height: 36px; padding: 6px 12px; font-size: 0.78rem; margin-top: 8px; }
     .rec-acoes { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
     .rec-acoes .btn-desfazer { margin-top: 0; }
@@ -179,6 +182,7 @@
         </div>
         <div class="bar" id="cargaBar"><i style="width:0%"></i></div>
         <button class="btn btn-wide btn-falta" id="btnFalta" onclick="conferirFaltam()" disabled>O que falta?</button>
+        <button class="btn-ghost btn-wide btn-baixar" id="btnBaixarTodas" onclick="baixarTodas()" hidden>Dar baixa em todas que faltam</button>
         <button class="btn-ghost btn-wide btn-zerar" id="btnZerar" onclick="zerarPedido()" hidden>Zerar</button>
       </section>
 
@@ -226,7 +230,7 @@
   </main>
 
   <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js" defer></script>
-  <script src="bipar.js?v=2026-12-16-parcial"></script>
+  <script src="bipar.js?v=2026-12-17-baixa"></script>
   <script>
     if ('serviceWorker' in navigator) navigator.serviceWorker.register('bipar-sw.js', { scope: 'bipar' }).catch(() => {});
   </script>
